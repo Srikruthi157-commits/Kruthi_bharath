@@ -1,0 +1,3176 @@
+<!DOCTYPE html>
+<html lang="en" class="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ReliefSwarm — Autonomous Multi-Agent Disaster Relief Command</title>
+
+  <!-- Tailwind CSS -->
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script>
+    tailwind.config = {
+      darkMode: 'class',
+      theme: {
+        extend: {
+          colors: {
+            ops: {
+              bg: '#070b14',
+              panel: '#0f172a',
+              card: '#162033',
+              border: '#1e293b',
+              accent: '#06b6d4',
+            }
+          },
+          fontFamily: {
+            mono: ['ui-monospace', 'SFMono-Regular', 'Menlo', 'Monaco', 'Consolas', 'monospace']
+          }
+        }
+      }
+    };
+  </script>
+
+  <!-- Leaflet CSS & JS -->
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" crossorigin="" />
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin=""></script>
+
+  <!-- React 18 + Babel Standalone -->
+  <script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+  <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+
+  <!-- Mermaid for Architecture Diagram in Docs Modal -->
+  <script src="https://cdn.jsdelivr.net/npm/mermaid@10/dist/mermaid.min.js"></script>
+
+  <style>
+    html, body, #root {
+      height: 100%;
+      margin: 0;
+      background-color: #070b14;
+      color: #e2e8f0;
+      font-family: Inter, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }
+    .leaflet-container {
+      background: #0b1220 !important;
+      font-family: inherit;
+    }
+    .leaflet-popup-content-wrapper, .leaflet-popup-tip {
+      background: #0f172a !important;
+      color: #e2e8f0 !important;
+      border: 1px solid #334155;
+      box-shadow: 0 10px 25px rgba(0, 0, 0, 0.65);
+    }
+    .custom-scrollbar::-webkit-scrollbar {
+      width: 6px;
+      height: 6px;
+    }
+    .custom-scrollbar::-webkit-scrollbar-track {
+      background: #0b1120;
+    }
+    .custom-scrollbar::-webkit-scrollbar-thumb {
+      background: #334155;
+      border-radius: 3px;
+    }
+    .custom-scrollbar::-webkit-scrollbar-thumb:hover {
+      background: #475569;
+    }
+    @keyframes pulse-ring {
+      0% { transform: scale(0.85); opacity: 0.9; }
+      70% { transform: scale(1.65); opacity: 0; }
+      100% { transform: scale(1.65); opacity: 0; }
+    }
+    .pulse-ring {
+      animation: pulse-ring 2s cubic-bezier(0.215, 0.61, 0.355, 1) infinite;
+    }
+    .vehicle-marker-icon {
+      transition: transform 0.6s ease;
+    }
+  </style>
+</head>
+<body>
+  <div id="root"></div>
+
+  <!-- ===================================================================== -->
+  <!-- PART 1: CORE ENGINE — EVENT BUS, ROAD GRAPH, SIMULATOR & 8 AGENTS      -->
+  <!-- Pure ES6 JavaScript (zero JSX) for clean modularity & Node testability -->
+  <!-- ===================================================================== -->
+  <script id="reliefswarm-engine">
+    (function (globalScope) {
+      "use strict";
+
+      // ---------------------------------------------------------------------
+      // 1. CONSTANTS, GUARDRAILS & GEO HELPERS
+      // ---------------------------------------------------------------------
+      const GUARDRAILS = {
+        AUTONOMOUS_ORDER_CAP_USD: 15000,
+        HIGH_RISK_ROUTE_THRESHOLD: 0.45,
+        BLOCKED_HAZARD_SEVERITY: 0.72,
+        MAX_SINGLE_ORDER_QTY: 1500
+      };
+
+      const ITEM_UNIT_COSTS = {
+        water: 3.5,     // $/unit (case)
+        food: 9.0,      // $/unit (MRE pack)
+        medicine: 42.0, // $/unit (trauma/insulin kit)
+        blankets: 12.0, // $/unit (thermal pack)
+        fuel: 4.8       // $/liter-unit
+      };
+
+      const VEHICLE_SPECS = {
+        truck: { speedKmh: 48, fuelBurnPerKm: 0.45, label: "Heavy Relief Truck" },
+        boat:  { speedKmh: 30, fuelBurnPerKm: 0.55, label: "Amphibious Rescue Boat" },
+        drone: { speedKmh: 84, fuelBurnPerKm: 0.25, label: "Heavy-Lift Med Drone" }
+      };
+
+      function uid(prefix) {
+        return prefix + "-" + Math.random().toString(36).slice(2, 7).toUpperCase();
+      }
+
+      function nowIso() {
+        return new Date().toISOString();
+      }
+
+      function haversineKm(lat1, lon1, lat2, lon2) {
+        const R = 6371;
+        const dLat = ((lat2 - lat1) * Math.PI) / 180;
+        const dLon = ((lon2 - lon1) * Math.PI) / 180;
+        const a =
+          Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+          Math.cos((lat1 * Math.PI) / 180) *
+            Math.cos((lat2 * Math.PI) / 180) *
+            Math.sin(dLon / 2) *
+            Math.sin(dLon / 2);
+        return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+      }
+
+      function createPolygonFromCircle(centerLat, centerLon, radiusKm, sides = 8, seed = 1) {
+        const pts = [];
+        for (let i = 0; i < sides; i++) {
+          const angle = (i / sides) * Math.PI * 2;
+          const jitter = 0.86 + 0.26 * Math.abs(Math.sin(i * 2.3 + seed));
+          const r = radiusKm * jitter;
+          const dLat = (r / 111.0) * Math.sin(angle);
+          const dLon = (r / (111.0 * Math.cos((centerLat * Math.PI) / 180))) * Math.cos(angle);
+          pts.push([+(centerLat + dLat).toFixed(5), +(centerLon + dLon).toFixed(5)]);
+        }
+        return pts;
+      }
+
+      function pointInPolygon(lat, lon, polygon) {
+        let inside = false;
+        for (let i = 0, j = polygon.length - 1; i < polygon.length; j = i++) {
+          const xi = polygon[i][0], yi = polygon[i][1];
+          const xj = polygon[j][0], yj = polygon[j][1];
+          const intersect =
+            yi > lon !== yj > lon &&
+            lat < ((xj - xi) * (lon - yi)) / (yj - yi + 1e-12) + xi;
+          if (intersect) inside = !inside;
+        }
+        return inside;
+      }
+
+      function segmentHazardExposure(lat1, lon1, lat2, lon2, hazards) {
+        let maxSeverity = 0;
+        const hitIds = [];
+        const samples = [0, 0.25, 0.5, 0.75, 1.0];
+        for (const h of hazards) {
+          if (!h.active) continue;
+          let hit = false;
+          for (const t of samples) {
+            const pLat = lat1 + (lat2 - lat1) * t;
+            const pLon = lon1 + (lon2 - lon1) * t;
+            if (
+              pointInPolygon(pLat, pLon, h.polygon) ||
+              haversineKm(pLat, pLon, h.center[0], h.center[1]) <= h.radiusKm * 0.92
+            ) {
+              hit = true;
+              break;
+            }
+          }
+          if (hit) {
+            hitIds.push(h.id);
+            if (h.severity > maxSeverity) maxSeverity = h.severity;
+          }
+        }
+        return { maxSeverity, hitIds };
+      }
+
+      // ---------------------------------------------------------------------
+      // 2. TYPED ASYNC EVENT BUS (IN-MEMORY PUB/SUB)
+      // ---------------------------------------------------------------------
+      class AsyncEventBus {
+        constructor() {
+          this.subscribers = new Map();
+          this.messageLog = [];
+          this.maxLog = 180;
+        }
+
+        subscribe(topic, handler) {
+          if (!this.subscribers.has(topic)) {
+            this.subscribers.set(topic, new Set());
+          }
+          this.subscribers.get(topic).add(handler);
+          return () => this.subscribers.get(topic).delete(handler);
+        }
+
+        publish(topic, payload) {
+          const envelope = {
+            id: uid("MSG"),
+            topic,
+            timestamp: nowIso(),
+            agent: payload.agent || "System",
+            schema: payload.schema || topic,
+            payload
+          };
+          this.messageLog.unshift(envelope);
+          if (this.messageLog.length > this.maxLog) {
+            this.messageLog.length = this.maxLog;
+          }
+          const handlers = this.subscribers.get(topic);
+          if (handlers) {
+            for (const fn of handlers) {
+              try {
+                fn(envelope);
+              } catch (err) {
+                console.error("[EventBus] handler error on", topic, err);
+              }
+            }
+          }
+          const wildcard = this.subscribers.get("*");
+          if (wildcard) {
+            for (const fn of wildcard) {
+              try {
+                fn(envelope);
+              } catch (err) {
+                console.error("[EventBus] wildcard error", err);
+              }
+            }
+          }
+          return envelope;
+        }
+      }
+
+      // ---------------------------------------------------------------------
+      // 3. CITY GRAPH & REALISTIC SEED GENERATOR (HOUSTON GULF METRO)
+      // ---------------------------------------------------------------------
+      function createCityGraph() {
+        const nodes = {
+          // Warehouses
+          N_W1: { id: "N_W1", name: "North Logistics Hub",     lat: 29.812, lon: -95.382, type: "road" },
+          N_W2: { id: "N_W2", name: "Port Medical Depot",      lat: 29.742, lon: -95.286, type: "both" },
+          N_W3: { id: "N_W3", name: "Westside Relief Base",    lat: 29.756, lon: -95.448, type: "road" },
+          // Shelters & Hospitals
+          N_S1: { id: "N_S1", name: "Bayou General Hospital",  lat: 29.759, lon: -95.367, type: "both" },
+          N_S2: { id: "N_S2", name: "Eastside Community Ctr",  lat: 29.766, lon: -95.318, type: "both" },
+          N_S3: { id: "N_S3", name: "Heights High Shelter",    lat: 29.796, lon: -95.401, type: "road" },
+          N_S4: { id: "N_S4", name: "Harbor Clinic (Remote)",  lat: 29.726, lon: -95.274, type: "both" },
+          N_S5: { id: "N_S5", name: "Southpark Relief Ctr",    lat: 29.711, lon: -95.364, type: "road" },
+          N_S6: { id: "N_S6", name: "Memorial Field Hospital", lat: 29.776, lon: -95.432, type: "road" },
+          // Highway & Bayou Junctions
+          J1:   { id: "J1",   name: "I-45 North Interchange",  lat: 29.792, lon: -95.374, type: "road" },
+          J2:   { id: "J2",   name: "I-10 East Corridor",      lat: 29.779, lon: -95.324, type: "road" },
+          J3:   { id: "J3",   name: "Downtown Bayou Bridge",   lat: 29.763, lon: -95.352, type: "both" },
+          J4:   { id: "J4",   name: "Midtown Crossroad",       lat: 29.742, lon: -95.376, type: "road" },
+          J5:   { id: "J5",   name: "West Loop Jct",           lat: 29.768, lon: -95.414, type: "road" },
+          J6:   { id: "J6",   name: "South Ring Beltway",      lat: 29.722, lon: -95.405, type: "road" },
+          J7:   { id: "J7",   name: "SE Industrial Bypass",    lat: 29.724, lon: -95.326, type: "road" },
+          J8:   { id: "J8",   name: "North Ring East",         lat: 29.804, lon: -95.322, type: "road" },
+          J9:   { id: "J9",   name: "Ship Channel Lock",       lat: 29.748, lon: -95.308, type: "water" },
+          J10:  { id: "J10",  name: "Buffalo Bayou Bend",      lat: 29.761, lon: -95.337, type: "water" }
+        };
+
+        // [from, to, mode ('road' | 'water' | 'both'), name]
+        const rawEdges = [
+          ["N_W1", "J1", "road", "I-45 Northbound"],
+          ["N_W1", "N_S3", "road", "Crosstimbers Ave"],
+          ["N_W1", "J8", "road", "Loop 610 North"],
+          ["J8", "J2", "road", "US-59 Eastex"],
+          ["J1", "N_S3", "road", "Heights Blvd"],
+          ["J1", "N_S1", "road", "I-45 Central"],
+          ["J1", "J2", "road", "I-10 Crosstown"],
+          ["N_S3", "N_S6", "road", "18th St West"],
+          ["N_S3", "J5", "road", "TC Jester Pkwy"],
+          ["N_W3", "N_S6", "road", "Katy Fwy West"],
+          ["N_W3", "J5", "road", "I-10 West"],
+          ["N_W3", "J6", "road", "Westpark Tollway"],
+          ["N_S6", "J5", "road", "Memorial Dr"],
+          ["J5", "N_S1", "road", "Allen Pkwy"],
+          ["J5", "J4", "road", "Montrose Blvd"],
+          ["N_S1", "J3", "road", "Main St Bridge"],
+          ["N_S1", "J4", "road", "US-59 South"],
+          ["J3", "J2", "road", "Jensen Dr"],
+          ["J3", "N_S2", "road", "Navigation Blvd"],
+          ["J2", "N_S2", "road", "Lockwood Dr"],
+          ["J2", "N_W2", "road", "I-10 East Freight"],
+          ["N_S2", "N_W2", "road", "Clinton Dr"],
+          ["J4", "N_S5", "road", "SH-288 South"],
+          ["J4", "J6", "road", "I-610 West-South"],
+          ["J4", "J7", "road", "I-45 Gulf Fwy"],
+          ["J6", "N_S5", "road", "South Loop W"],
+          ["N_S5", "J7", "road", "Airport Blvd"],
+          ["J7", "N_S4", "road", "Pasadena Fwy"],
+          ["J7", "N_W2", "road", "Galena Park Rd"],
+          ["N_W2", "N_S4", "road", "Ship Channel Bridge"],
+          // Waterway edges for Rescue Boats
+          ["N_W2", "J9", "water", "Ship Channel Main"],
+          ["N_W2", "N_S4", "water", "Harbor Turning Basin"],
+          ["J9", "N_S2", "water", "East Bayou Reach"],
+          ["J9", "J10", "water", "Lower Buffalo Bayou"],
+          ["J10", "J3", "water", "Midtown Bayou Channel"],
+          ["J3", "N_S1", "water", "Bayou Park Basin"]
+        ];
+
+        const edges = rawEdges.map(([a, b, mode, roadName], idx) => ({
+          id: "E" + (idx + 1),
+          from: a,
+          to: b,
+          mode,
+          roadName,
+          distanceKm: +haversineKm(nodes[a].lat, nodes[a].lon, nodes[b].lat, nodes[b].lon).toFixed(2)
+        }));
+
+        return { nodes, edges };
+      }
+
+      function createSeedState() {
+        const graph = createCityGraph();
+
+        const warehouses = [
+          {
+            id: "WH-1",
+            name: "North Logistics Hub",
+            nodeId: "N_W1",
+            lat: 29.812,
+            lon: -95.382,
+            inventory: {
+              water:    { qty: 680, threshold: 200, expiryDays: 180 },
+              food:     { qty: 540, threshold: 180, expiryDays: 90 },
+              medicine: { qty: 140, threshold: 60,  expiryDays: 21 },
+              blankets: { qty: 420, threshold: 120, expiryDays: 365 },
+              fuel:     { qty: 900, threshold: 250, expiryDays: 120 }
+            }
+          },
+          {
+            id: "WH-2",
+            name: "Port Medical Depot",
+            nodeId: "N_W2",
+            lat: 29.742,
+            lon: -95.286,
+            inventory: {
+              water:    { qty: 320, threshold: 180, expiryDays: 150 },
+              food:     { qty: 240, threshold: 150, expiryDays: 60 },
+              medicine: { qty: 220, threshold: 80,  expiryDays: 9 }, // near-expiry cold chain
+              blankets: { qty: 190, threshold: 100, expiryDays: 365 },
+              fuel:     { qty: 640, threshold: 200, expiryDays: 100 }
+            }
+          },
+          {
+            id: "WH-3",
+            name: "Westside Relief Base",
+            nodeId: "N_W3",
+            lat: 29.756,
+            lon: -95.448,
+            inventory: {
+              water:    { qty: 510, threshold: 180, expiryDays: 200 },
+              food:     { qty: 460, threshold: 160, expiryDays: 110 },
+              medicine: { qty: 95,  threshold: 50,  expiryDays: 30 },
+              blankets: { qty: 340, threshold: 120, expiryDays: 365 },
+              fuel:     { qty: 750, threshold: 200, expiryDays: 140 }
+            }
+          }
+        ];
+
+        const shelters = [
+          {
+            id: "SH-1",
+            name: "Bayou General Hospital",
+            nodeId: "N_S1",
+            lat: 29.759,
+            lon: -95.367,
+            type: "hospital",
+            capacity: 420,
+            occupancy: 340,
+            isRemoteOrVulnerable: true,
+            requests: [
+              { id: "REQ-101", item: "medicine", qty: 55, urgency: "critical", peopleAffected: 160, waitMinutes: 14, status: "pending" },
+              { id: "REQ-102", item: "water",    qty: 140, urgency: "high",     peopleAffected: 340, waitMinutes: 18, status: "pending" }
+            ]
+          },
+          {
+            id: "SH-2",
+            name: "Eastside Community Shelter",
+            nodeId: "N_S2",
+            lat: 29.766,
+            lon: -95.318,
+            type: "shelter",
+            capacity: 300,
+            occupancy: 215,
+            isRemoteOrVulnerable: false,
+            requests: [
+              { id: "REQ-103", item: "food", qty: 120, urgency: "high", peopleAffected: 215, waitMinutes: 11, status: "pending" }
+            ]
+          },
+          {
+            id: "SH-3",
+            name: "Heights High Shelter",
+            nodeId: "N_S3",
+            lat: 29.796,
+            lon: -95.401,
+            type: "shelter",
+            capacity: 260,
+            occupancy: 140,
+            isRemoteOrVulnerable: false,
+            requests: [
+              { id: "REQ-104", item: "blankets", qty: 80, urgency: "medium", peopleAffected: 140, waitMinutes: 9, status: "pending" }
+            ]
+          },
+          {
+            id: "SH-4",
+            name: "Harbor Clinic (Vulnerable)",
+            nodeId: "N_S4",
+            lat: 29.726,
+            lon: -95.274,
+            type: "hospital",
+            capacity: 140,
+            occupancy: 118,
+            isRemoteOrVulnerable: true,
+            requests: [
+              { id: "REQ-105", item: "medicine", qty: 35, urgency: "critical", peopleAffected: 95, waitMinutes: 27, status: "pending" }
+            ]
+          },
+          {
+            id: "SH-5",
+            name: "Southpark Relief Center",
+            nodeId: "N_S5",
+            lat: 29.711,
+            lon: -95.364,
+            type: "shelter",
+            capacity: 320,
+            occupancy: 245,
+            isRemoteOrVulnerable: true,
+            requests: [
+              { id: "REQ-106", item: "water", qty: 160, urgency: "high", peopleAffected: 245, waitMinutes: 22, status: "pending" }
+            ]
+          },
+          {
+            id: "SH-6",
+            name: "Memorial Field Hospital",
+            nodeId: "N_S6",
+            lat: 29.776,
+            lon: -95.432,
+            type: "hospital",
+            capacity: 220,
+            occupancy: 150,
+            isRemoteOrVulnerable: false,
+            requests: [
+              { id: "REQ-107", item: "fuel", qty: 90, urgency: "medium", peopleAffected: 150, waitMinutes: 8, status: "pending" }
+            ]
+          }
+        ];
+
+        const vehicles = [
+          { id: "VEH-T1", name: "Titan Truck 01",   type: "truck", homeWarehouseId: "WH-1", nodeId: "N_W1", lat: 29.812, lon: -95.382, capacity: 220, fuelPct: 92, status: "idle", missionId: null, cargo: null },
+          { id: "VEH-T2", name: "Titan Truck 02",   type: "truck", homeWarehouseId: "WH-1", nodeId: "N_W1", lat: 29.812, lon: -95.382, capacity: 200, fuelPct: 88, status: "idle", missionId: null, cargo: null },
+          { id: "VEH-T3", name: "Atlas Truck 03",   type: "truck", homeWarehouseId: "WH-3", nodeId: "N_W3", lat: 29.756, lon: -95.448, capacity: 240, fuelPct: 95, status: "idle", missionId: null, cargo: null },
+          { id: "VEH-T4", name: "Gulf Rig 04",      type: "truck", homeWarehouseId: "WH-2", nodeId: "N_W2", lat: 29.742, lon: -95.286, capacity: 180, fuelPct: 84, status: "idle", missionId: null, cargo: null },
+          { id: "VEH-B1", name: "Bayou Skiff 01",   type: "boat",  homeWarehouseId: "WH-2", nodeId: "N_W2", lat: 29.742, lon: -95.286, capacity: 160, fuelPct: 90, status: "idle", missionId: null, cargo: null },
+          { id: "VEH-B2", name: "Channel Craft 02", type: "boat",  homeWarehouseId: "WH-2", nodeId: "N_W2", lat: 29.742, lon: -95.286, capacity: 140, fuelPct: 86, status: "idle", missionId: null, cargo: null },
+          { id: "VEH-D1", name: "MedWing Drone 01", type: "drone", homeWarehouseId: "WH-1", nodeId: "N_W1", lat: 29.812, lon: -95.382, capacity: 60,  fuelPct: 96, status: "idle", missionId: null, cargo: null },
+          { id: "VEH-D2", name: "SwiftLift Drone 02", type: "drone", homeWarehouseId: "WH-3", nodeId: "N_W3", lat: 29.756, lon: -95.448, capacity: 65,  fuelPct: 93, status: "idle", missionId: null, cargo: null }
+        ];
+
+        const hazards = [
+          {
+            id: "HAZ-1",
+            name: "Buffalo Bayou Flash Flood",
+            type: "flood",
+            severity: 0.66,
+            center: [29.762, -95.342],
+            radiusKm: 1.55,
+            polygon: createPolygonFromCircle(29.762, -95.342, 1.55, 8, 1.2),
+            active: true,
+            description: "Rising bayou waters partially submerging east-central arterial lanes."
+          },
+          {
+            id: "HAZ-2",
+            name: "Galena Industrial Road Closure",
+            type: "road_closure",
+            severity: 0.78,
+            center: [29.733, -95.312],
+            radiusKm: 1.15,
+            polygon: createPolygonFromCircle(29.733, -95.312, 1.15, 7, 3.4),
+            active: true,
+            description: "Downed power lines and chemical tanker barrier blocking road transit."
+          }
+        ];
+
+        const suppliers = [
+          { id: "SUP-1", name: "GulfMed Logistics",      priceMultiplier: 1.00, etaMinutes: 10, reliability: 0.96, specialty: "medical & water" },
+          { id: "SUP-2", name: "LoneStar Relief Supply", priceMultiplier: 0.88, etaMinutes: 18, reliability: 0.91, specialty: "bulk food & blankets" },
+          { id: "SUP-3", name: "RapidAir Humanitarian",  priceMultiplier: 1.28, etaMinutes: 5,  reliability: 0.98, specialty: "airlift surge" }
+        ];
+
+        return {
+          city: "Houston Gulf Coast Metro",
+          tickCount: 0,
+          disasterActive: false,
+          weather: {
+            source: "initializing",
+            temperatureC: 26.4,
+            precipitationMm: 8.2,
+            windSpeedKmh: 28.0,
+            condition: "Heavy Squalls",
+            updatedAt: nowIso()
+          },
+          graph,
+          warehouses,
+          shelters,
+          vehicles,
+          hazards,
+          suppliers,
+          missions: [],
+          orders: [],
+          approvals: [],
+          auditTrail: [],
+          kpis: {
+            deliveredUnits: 0,
+            completedMissions: 0,
+            reroutesCount: 0,
+            autoOrdersCount: 0
+          }
+        };
+      }
+
+      // ---------------------------------------------------------------------
+      // 4. EIGHT SPECIALIZED AGENTS (MODULE CLASSES WITH ROLES, TOOLS, I/O)
+      // ---------------------------------------------------------------------
+
+      // Agent 1: Weather & Hazard Agent
+      class WeatherHazardAgent {
+        constructor(bus, state) {
+          this.id = "WeatherHazardAgent";
+          this.role = "Ingests Open-Meteo telemetry & hazard polygons (severity 0-1)";
+          this.tools = ["fetchOpenMeteo", "evaluateHazardPolygons", "spawnHazardZone"];
+          this.bus = bus;
+          this.state = state;
+          this.lastFetchMs = 0;
+        }
+
+        async senseWeather(force = false) {
+          const now = Date.now();
+          if (!force && now - this.lastFetchMs < 45000) return this.state.weather;
+          this.lastFetchMs = now;
+          try {
+            if (typeof fetch !== "function") throw new Error("fetch unavailable");
+            const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+            const timer = controller ? setTimeout(() => controller.abort(), 3500) : null;
+            const url =
+              "https://api.open-meteo.com/v1/forecast?latitude=29.7604&longitude=-95.3698&current=temperature_2m,precipitation,wind_speed_10m";
+            const res = await fetch(url, controller ? { signal: controller.signal } : undefined);
+            if (timer) clearTimeout(timer);
+            if (!res.ok) throw new Error("Open-Meteo HTTP " + res.status);
+            const data = await res.json();
+            const cur = data.current || {};
+            const precip = typeof cur.precipitation === "number" ? cur.precipitation : 0;
+            const wind = typeof cur.wind_speed_10m === "number" ? cur.wind_speed_10m : 14;
+            const temp = typeof cur.temperature_2m === "number" ? cur.temperature_2m : 25;
+            this.state.weather = {
+              source: "open-meteo-live",
+              temperatureC: temp,
+              precipitationMm: this.state.disasterActive ? Math.max(precip, 34.5) : precip,
+              windSpeedKmh: this.state.disasterActive ? Math.max(wind, 52.0) : wind,
+              condition: this.state.disasterActive
+                ? "Flash Flood Emergency"
+                : precip > 5
+                ? "Storm Rain"
+                : wind > 35
+                ? "High Wind Advisory"
+                : "Coastal Overcast",
+              updatedAt: nowIso()
+            };
+          } catch (_err) {
+            // Deterministic weather telemetry fallback
+            this.state.weather = {
+              source: "deterministic-fallback",
+              temperatureC: this.state.disasterActive ? 23.8 : 26.2,
+              precipitationMm: this.state.disasterActive ? 41.6 : 6.4,
+              windSpeedKmh: this.state.disasterActive ? 54.0 : 24.5,
+              condition: this.state.disasterActive ? "Severe Storm Surge" : "Coastal Squalls",
+              updatedAt: nowIso()
+            };
+          }
+          this.bus.publish("weather.hazard.update", {
+            agent: this.id,
+            schema: "WeatherHazardUpdate",
+            weather: this.state.weather,
+            activeHazards: this.state.hazards.filter((h) => h.active).map((h) => ({
+              id: h.id,
+              name: h.name,
+              type: h.type,
+              severity: h.severity
+            }))
+          });
+          return this.state.weather;
+        }
+
+        spawnHazard(hazardSpec) {
+          const hazard = {
+            id: hazardSpec.id || uid("HAZ"),
+            name: hazardSpec.name,
+            type: hazardSpec.type || "flood",
+            severity: Math.min(1, Math.max(0, hazardSpec.severity)),
+            center: hazardSpec.center,
+            radiusKm: hazardSpec.radiusKm || 1.5,
+            polygon: createPolygonFromCircle(
+              hazardSpec.center[0],
+              hazardSpec.center[1],
+              hazardSpec.radiusKm || 1.5,
+              8,
+              Math.random() * 5
+            ),
+            active: true,
+            description: hazardSpec.description || "Dynamic hazard zone spawned."
+          };
+          this.state.hazards.push(hazard);
+          this.bus.publish("weather.hazard.update", {
+            agent: this.id,
+            schema: "WeatherHazardUpdate",
+            event: "HAZARD_SPAWNED",
+            hazard: { id: hazard.id, name: hazard.name, type: hazard.type, severity: hazard.severity },
+            summary: `Spawned ${hazard.type.toUpperCase()} "${hazard.name}" (severity ${(hazard.severity * 100).toFixed(0)}%)`
+          });
+          return hazard;
+        }
+      }
+
+      // Agent 2: Fleet Tracking Agent (2s GPS telemetry stream)
+      class FleetTrackingAgent {
+        constructor(bus, state) {
+          this.id = "FleetTrackingAgent";
+          this.role = "Simulates 8 vehicles (trucks, drones, boats) with 2s GPS & fuel stream";
+          this.tools = ["streamPositions", "advanceVehicleAlongRoute", "refuelAtDepot"];
+          this.bus = bus;
+          this.state = state;
+        }
+
+        step(simMinutesPerTick = 0.85, onDeliveryComplete) {
+          let moved = 0;
+          for (const veh of this.state.vehicles) {
+            if (veh.status === "idle") {
+              // Slow trickle recharge at depot
+              if (veh.fuelPct < 98) veh.fuelPct = Math.min(100, +(veh.fuelPct + 1.5).toFixed(1));
+              continue;
+            }
+            const mission = this.state.missions.find((m) => m.id === veh.missionId);
+            if (!mission || !mission.route || !mission.route.coordinates || mission.route.coordinates.length < 2) {
+              continue;
+            }
+            if (mission.status === "awaiting_approval") continue;
+
+            moved++;
+            const spec = VEHICLE_SPECS[veh.type];
+            const distKmThisTick = (spec.speedKmh / 60) * simMinutesPerTick;
+            const totalKm = Math.max(0.4, mission.route.distanceKm);
+            const progressStep = distKmThisTick / totalKm;
+
+            mission.progress = Math.min(1, (mission.progress || 0) + progressStep);
+            const remainingRatio = Math.max(0, 1 - mission.progress);
+            mission.etaRemainingMin = +(mission.route.etaMinutes * remainingRatio).toFixed(1);
+
+            // Interpolate lat/lon along polyline
+            const coords = mission.route.coordinates;
+            const totalSegs = coords.length - 1;
+            const scaled = mission.progress * totalSegs;
+            const segIdx = Math.min(totalSegs - 1, Math.floor(scaled));
+            const localT = scaled - segIdx;
+            const [latA, lonA] = coords[segIdx];
+            const [latB, lonB] = coords[segIdx + 1];
+            veh.lat = +(latA + (latB - latA) * localT).toFixed(5);
+            veh.lon = +(lonA + (lonB - lonA) * localT).toFixed(5);
+            veh.fuelPct = Math.max(8, +(veh.fuelPct - distKmThisTick * spec.fuelBurnPerKm).toFixed(1));
+
+            if (mission.progress >= 1) {
+              if (veh.status === "en_route") {
+                if (onDeliveryComplete) onDeliveryComplete(mission, veh);
+                // Return trip to home warehouse
+                const wh = this.state.warehouses.find((w) => w.id === veh.homeWarehouseId);
+                veh.status = "returning";
+                veh.cargo = null;
+                mission.status = "completed";
+                mission.completedAt = nowIso();
+                // Simple return path back to home depot
+                veh.returnMission = {
+                  targetLat: wh.lat,
+                  targetLon: wh.lon,
+                  targetNodeId: wh.nodeId,
+                  progress: 0,
+                  startLat: veh.lat,
+                  startLon: veh.lon
+                };
+                veh.missionId = null;
+              }
+            }
+          }
+
+          // Advance returning vehicles back to home depot
+          for (const veh of this.state.vehicles) {
+            if (veh.status === "returning" && veh.returnMission) {
+              const rm = veh.returnMission;
+              rm.progress = Math.min(1, rm.progress + 0.16);
+              veh.lat = +(rm.startLat + (rm.targetLat - rm.startLat) * rm.progress).toFixed(5);
+              veh.lon = +(rm.startLon + (rm.targetLon - rm.startLon) * rm.progress).toFixed(5);
+              if (rm.progress >= 1) {
+                veh.status = "idle";
+                veh.nodeId = rm.targetNodeId;
+                veh.lat = rm.targetLat;
+                veh.lon = rm.targetLon;
+                delete veh.returnMission;
+              }
+            }
+          }
+
+          if (moved > 0 || this.state.tickCount % 3 === 0) {
+            this.bus.publish("fleet.telemetry", {
+              agent: this.id,
+              schema: "FleetTelemetryEvent",
+              activeVehicles: this.state.vehicles.filter((v) => v.status !== "idle").length,
+              summary: `GPS stream: ${this.state.vehicles.filter((v) => v.status === "en_route").length} en-route, ${this.state.vehicles.filter((v) => v.status === "idle").length} ready`
+            });
+          }
+        }
+      }
+
+      // Agent 3: Inventory Agent
+      class InventoryAgent {
+        constructor(bus, state) {
+          this.id = "InventoryAgent";
+          this.role = "Tracks supplies across 3 warehouses with quantities, thresholds & expiry";
+          this.tools = ["scanWarehouses", "reserveStock", "checkExpiries", "applyInboundStock"];
+          this.bus = bus;
+          this.state = state;
+        }
+
+        scan() {
+          const lowStockAlerts = [];
+          const expiryAlerts = [];
+          for (const wh of this.state.warehouses) {
+            for (const [item, entry] of Object.entries(wh.inventory)) {
+              if (entry.qty < entry.threshold) {
+                lowStockAlerts.push({
+                  warehouseId: wh.id,
+                  warehouseName: wh.name,
+                  item,
+                  qty: entry.qty,
+                  threshold: entry.threshold,
+                  deficit: entry.threshold * 2 - entry.qty
+                });
+              }
+              if (entry.expiryDays <= 14) {
+                expiryAlerts.push({
+                  warehouseId: wh.id,
+                  item,
+                  expiryDays: entry.expiryDays,
+                  qty: entry.qty
+                });
+              }
+            }
+          }
+          if (lowStockAlerts.length > 0) {
+            this.bus.publish("inventory.snapshot", {
+              agent: this.id,
+              schema: "InventorySnapshot",
+              lowStockAlerts,
+              expiryAlerts,
+              summary: `Low stock alert: ${lowStockAlerts.map((a) => `${a.item}@${a.warehouseId} (${a.qty})`).join(", ")}`
+            });
+          }
+          return { lowStockAlerts, expiryAlerts };
+        }
+
+        findBestWarehouseFor(item, qty, targetNode) {
+          const candidates = [];
+          for (const wh of this.state.warehouses) {
+            const stock = wh.inventory[item];
+            if (stock && stock.qty >= Math.min(qty, 20)) {
+              const dist = haversineKm(wh.lat, wh.lon, targetNode.lat, targetNode.lon);
+              // Prioritize cold-chain near-expiry items first if medicine
+              const expiryBonus = stock.expiryDays <= 14 ? 2.5 : 0;
+              const score = stock.qty / Math.max(1, qty) * 10 - dist * 1.4 + expiryBonus;
+              candidates.push({ warehouse: wh, available: stock.qty, distKm: dist, score });
+            }
+          }
+          candidates.sort((a, b) => b.score - a.score);
+          return candidates;
+        }
+
+        reserve(warehouseId, item, qty) {
+          const wh = this.state.warehouses.find((w) => w.id === warehouseId);
+          if (!wh || !wh.inventory[item]) return 0;
+          const taken = Math.min(wh.inventory[item].qty, qty);
+          wh.inventory[item].qty -= taken;
+          return taken;
+        }
+      }
+
+      // Agent 4: Demand Agent
+      class DemandAgent {
+        constructor(bus, state) {
+          this.id = "DemandAgent";
+          this.role = "Ranks shelter/hospital requests by people x urgency x wait x fairness";
+          this.tools = ["ingestRequest", "scorePriorityFairness", "incrementWaitTimers"];
+          this.bus = bus;
+          this.state = state;
+        }
+
+        rankAllPending(incrementWaitMin = 0.85) {
+          const urgencyWeight = { critical: 4.0, high: 3.0, medium: 2.0, low: 1.0 };
+          const ranked = [];
+
+          for (const sh of this.state.shelters) {
+            for (const req of sh.requests) {
+              if (req.status !== "pending") continue;
+              req.waitMinutes = +(req.waitMinutes + incrementWaitMin).toFixed(1);
+              const u = urgencyWeight[req.urgency] || 2.0;
+              const waitMult = 1 + Math.min(req.waitMinutes, 120) / 28;
+              const fairnessBoost = sh.isRemoteOrVulnerable ? 1.35 : 1.0;
+              const starvationGuard = req.waitMinutes >= 24 ? 1.25 : 1.0;
+              const score = Math.round(req.peopleAffected * u * waitMult * fairnessBoost * starvationGuard);
+              req.priorityScore = score;
+              req.fairnessApplied = sh.isRemoteOrVulnerable || req.waitMinutes >= 24;
+              ranked.push({
+                request: req,
+                shelter: sh,
+                priorityScore: score,
+                fairnessBoost,
+                starvationGuard
+              });
+            }
+          }
+
+          ranked.sort((a, b) => b.priorityScore - a.priorityScore);
+          if (ranked.length > 0 && this.state.tickCount % 2 === 0) {
+            const top = ranked[0];
+            this.bus.publish("demand.prioritized", {
+              agent: this.id,
+              schema: "DemandPrioritized",
+              pendingCount: ranked.length,
+              topPriority: {
+                shelter: top.shelter.name,
+                item: top.request.item,
+                qty: top.request.qty,
+                score: top.priorityScore,
+                fairnessApplied: top.request.fairnessApplied
+              },
+              summary: `Top demand: ${top.shelter.name} needs ${top.request.qty} ${top.request.item} (score ${top.priorityScore}${top.request.fairnessApplied ? ", fairness boost" : ""})`
+            });
+          }
+          return ranked;
+        }
+      }
+
+      // Agent 5: Route Safety Agent
+      class RouteSafetyAgent {
+        constructor(bus, state) {
+          this.id = "RouteSafetyAgent";
+          this.role = "Computes safe graph/aerial/water routes avoiding hazards; live re-routes";
+          this.tools = ["computeSafeRoute", "checkActiveRoutesForHazards"];
+          this.bus = bus;
+          this.state = state;
+        }
+
+        computeRoute(startNodeId, endNodeId, vehicleType) {
+          const { nodes, edges } = this.state.graph;
+          const start = nodes[startNodeId];
+          const end = nodes[endNodeId];
+          if (!start || !end) return null;
+
+          // Drones fly direct aerial corridors with storm/wind evaluation
+          if (vehicleType === "drone") {
+            const steps = 4;
+            const coords = [];
+            for (let i = 0; i <= steps; i++) {
+              const t = i / steps;
+              coords.push([
+                +(start.lat + (end.lat - start.lat) * t).toFixed(5),
+                +(start.lon + (end.lon - start.lon) * t).toFixed(5)
+              ]);
+            }
+            const distKm = +haversineKm(start.lat, start.lon, end.lat, end.lon).toFixed(2);
+            const exposure = segmentHazardExposure(start.lat, start.lon, end.lat, end.lon, this.state.hazards);
+            const windRisk = Math.min(0.45, Math.max(0, (this.state.weather.windSpeedKmh - 22) / 90));
+            const stormRisk = exposure.maxSeverity * 0.42;
+            const riskScore = +Math.min(0.95, windRisk + stormRisk).toFixed(2);
+            const etaMinutes = +((distKm / VEHICLE_SPECS.drone.speedKmh) * 60).toFixed(1);
+            return {
+              feasible: true,
+              pathNodes: [startNodeId, endNodeId],
+              coordinates: coords,
+              distanceKm: distKm,
+              etaMinutes: Math.max(2.0, etaMinutes),
+              riskScore,
+              avoidedHazards: exposure.hitIds,
+              mode: "aerial"
+            };
+          }
+
+          // Dijkstra over city graph for Trucks and Boats
+          const dist = {};
+          const prev = {};
+          const edgeUsed = {};
+          const riskAccum = {};
+          const visited = new Set();
+          const hazardsHit = new Set();
+
+          for (const id of Object.keys(nodes)) {
+            dist[id] = Infinity;
+            riskAccum[id] = 0;
+          }
+          dist[startNodeId] = 0;
+
+          while (true) {
+            let u = null;
+            let best = Infinity;
+            for (const id of Object.keys(nodes)) {
+              if (!visited.has(id) && dist[id] < best) {
+                best = dist[id];
+                u = id;
+              }
+            }
+            if (!u || u === endNodeId || best === Infinity) break;
+            visited.add(u);
+
+            for (const e of edges) {
+              let v = null;
+              if (e.from === u) v = e.to;
+              else if (e.to === u) v = e.from;
+              if (!v || visited.has(v)) continue;
+
+              // Mode compatibility check
+              if (vehicleType === "truck" && e.mode === "water") continue;
+              if (vehicleType === "boat" && e.mode === "road") {
+                // Boats can cross road edges ONLY if flooded!
+                const floodExp = segmentHazardExposure(
+                  nodes[u].lat,
+                  nodes[u].lon,
+                  nodes[v].lat,
+                  nodes[v].lon,
+                  this.state.hazards.filter((h) => h.type === "flood")
+                );
+                if (floodExp.maxSeverity < 0.5) continue;
+              }
+
+              const exp = segmentHazardExposure(
+                nodes[u].lat,
+                nodes[u].lon,
+                nodes[v].lat,
+                nodes[v].lon,
+                this.state.hazards
+              );
+
+              let edgeRisk = 0;
+              let penaltyMult = 1.0;
+
+              if (vehicleType === "truck") {
+                if (exp.maxSeverity >= GUARDRAILS.BLOCKED_HAZARD_SEVERITY) {
+                  // Blocked by severe flood or road closure
+                  continue;
+                }
+                if (exp.maxSeverity > 0) {
+                  edgeRisk = exp.maxSeverity * 0.72;
+                  penaltyMult = 1 + exp.maxSeverity * 6.5;
+                }
+              } else if (vehicleType === "boat") {
+                const nonFlood = segmentHazardExposure(
+                  nodes[u].lat,
+                  nodes[u].lon,
+                  nodes[v].lat,
+                  nodes[v].lon,
+                  this.state.hazards.filter((h) => h.type !== "flood")
+                );
+                if (nonFlood.maxSeverity >= 0.8) continue;
+                edgeRisk = exp.maxSeverity * 0.25;
+                penaltyMult = 1 + exp.maxSeverity * 0.4;
+              }
+
+              const cost = e.distanceKm * penaltyMult;
+              if (dist[u] + cost < dist[v]) {
+                dist[v] = dist[u] + cost;
+                prev[v] = u;
+                edgeUsed[v] = e;
+                riskAccum[v] = Math.max(riskAccum[u], edgeRisk);
+                exp.hitIds.forEach((hid) => hazardsHit.add(hid));
+              }
+            }
+          }
+
+          if (dist[endNodeId] === Infinity) {
+            return { feasible: false, reason: "All graph edges blocked by severe hazards" };
+          }
+
+          const pathNodes = [];
+          let curr = endNodeId;
+          let realKm = 0;
+          while (curr) {
+            pathNodes.unshift(curr);
+            if (edgeUsed[curr]) realKm += edgeUsed[curr].distanceKm;
+            curr = prev[curr];
+          }
+          const coordinates = pathNodes.map((nid) => [nodes[nid].lat, nodes[nid].lon]);
+          const speed = VEHICLE_SPECS[vehicleType].speedKmh;
+          const etaMinutes = Math.max(2.5, +((realKm / speed) * 60 * (1 + riskAccum[endNodeId] * 0.35)).toFixed(1));
+          const avoidedHazards = this.state.hazards
+            .filter((h) => h.active && h.severity >= GUARDRAILS.BLOCKED_HAZARD_SEVERITY)
+            .map((h) => h.id);
+
+          return {
+            feasible: true,
+            pathNodes,
+            coordinates,
+            distanceKm: +realKm.toFixed(2),
+            etaMinutes,
+            riskScore: +Math.min(0.95, riskAccum[endNodeId]).toFixed(2),
+            avoidedHazards,
+            mode: vehicleType === "boat" ? "waterway" : "road"
+          };
+        }
+
+        // Dynamic live re-routing check when hazards change
+        checkAndRerouteActiveMissions(commsAgent) {
+          const reroutedMissions = [];
+          for (const mission of this.state.missions) {
+            if (mission.status !== "en_route") continue;
+            const veh = this.state.vehicles.find((v) => v.id === mission.vehicleId);
+            if (!veh || veh.type === "drone") continue;
+
+            // Check remaining coordinates from current position to destination
+            const coords = mission.route.coordinates;
+            const curIdx = Math.min(
+              coords.length - 1,
+              Math.floor((mission.progress || 0) * (coords.length - 1))
+            );
+            let pathCompromised = false;
+            let worstSeverity = 0;
+            for (let i = curIdx; i < coords.length - 1; i++) {
+              const exp = segmentHazardExposure(
+                coords[i][0],
+                coords[i][1],
+                coords[i + 1][0],
+                coords[i + 1][1],
+                this.state.hazards
+              );
+              if (veh.type === "truck" && exp.maxSeverity >= GUARDRAILS.BLOCKED_HAZARD_SEVERITY) {
+                pathCompromised = true;
+                worstSeverity = Math.max(worstSeverity, exp.maxSeverity);
+              }
+            }
+
+            if (pathCompromised) {
+              // Find nearest graph node to current vehicle position to re-route from
+              let nearestNodeId = mission.route.pathNodes[curIdx] || mission.route.pathNodes[0];
+              let bestD = Infinity;
+              for (const [nid, node] of Object.entries(this.state.graph.nodes)) {
+                if (veh.type === "truck" && node.type === "water") continue;
+                const d = haversineKm(veh.lat, veh.lon, node.lat, node.lon);
+                if (d < bestD) {
+                  bestD = d;
+                  nearestNodeId = nid;
+                }
+              }
+              const shelter = this.state.shelters.find((s) => s.id === mission.shelterId);
+              const newRoute = this.computeRoute(nearestNodeId, shelter.nodeId, veh.type);
+              if (newRoute && newRoute.feasible) {
+                // Prepend vehicle's current live GPS coordinate so polyline stays smooth
+                newRoute.coordinates.unshift([veh.lat, veh.lon]);
+                const oldEta = mission.etaRemainingMin;
+                mission.route = newRoute;
+                mission.progress = 0;
+                mission.etaRemainingMin = newRoute.etaMinutes;
+                mission.rerouted = true;
+                this.state.kpis.reroutesCount += 1;
+
+                const explanation = `Hazard severity ${(worstSeverity * 100).toFixed(
+                  0
+                )}% blocked ahead for ${veh.name}. Re-routed via [${newRoute.pathNodes.join(
+                  " -> "
+                )}] (${newRoute.distanceKm} km, ETA ${oldEta}m -> ${newRoute.etaMinutes}m, risk ${(
+                  newRoute.riskScore * 100
+                ).toFixed(0)}%).`;
+
+                this.bus.publish("route.computed", {
+                  agent: this.id,
+                  schema: "RouteComputed",
+                  rerouted: true,
+                  missionId: mission.id,
+                  vehicleId: veh.id,
+                  etaMinutes: newRoute.etaMinutes,
+                  riskScore: newRoute.riskScore,
+                  summary: explanation
+                });
+
+                commsAgent.logAudit({
+                  agent: this.id,
+                  action: "DYNAMIC_REROUTE",
+                  title: `Live Re-Route: ${veh.name} (${mission.id})`,
+                  reasoning: explanation,
+                  inputs: {
+                    vehicle: veh.id,
+                    nearestNode: nearestNodeId,
+                    destination: shelter.nodeId,
+                    hazardSeverity: worstSeverity
+                  },
+                  confidence: 0.94
+                });
+                reroutedMissions.push(mission);
+              }
+            }
+          }
+          return reroutedMissions;
+        }
+      }
+
+      // Agent 6: Procurement Agent
+      class ProcurementAgent {
+        constructor(bus, state) {
+          this.id = "ProcurementAgent";
+          this.role = "Compares suppliers (price, ETA, reliability) & auto-orders under $15k cap";
+          this.tools = ["compareSuppliers", "placePurchaseOrder", "tickInboundOrders"];
+          this.bus = bus;
+          this.state = state;
+        }
+
+        procureIfShort(warehouse, item, neededQty, commsAgent) {
+          // Avoid duplicate active orders for same warehouse & item
+          const existing = this.state.orders.find(
+            (o) =>
+              o.warehouseId === warehouse.id &&
+              o.item === item &&
+              (o.status === "in_transit" || o.status === "awaiting_approval")
+          );
+          if (existing) return existing;
+
+          const orderQty = Math.min(GUARDRAILS.MAX_SINGLE_ORDER_QTY, Math.max(240, neededQty * 2));
+          const basePrice = ITEM_UNIT_COSTS[item] || 8;
+
+          const quotes = this.state.suppliers.map((sup) => {
+            const unitCost = +(basePrice * sup.priceMultiplier).toFixed(2);
+            const totalCost = +(unitCost * orderQty).toFixed(2);
+            const speedWeight = this.state.disasterActive ? 1.8 : 1.1;
+            const score = +(
+              sup.reliability * 60 -
+              sup.etaMinutes * speedWeight -
+              sup.priceMultiplier * 14
+            ).toFixed(2);
+            return { supplier: sup, unitCost, totalCost, score };
+          });
+          quotes.sort((a, b) => b.score - a.score);
+          const winner = quotes[0];
+          const requiresApproval = winner.totalCost > GUARDRAILS.AUTONOMOUS_ORDER_CAP_USD;
+
+          const order = {
+            id: uid("PO"),
+            warehouseId: warehouse.id,
+            warehouseName: warehouse.name,
+            item,
+            quantity: orderQty,
+            supplierName: winner.supplier.name,
+            reliability: winner.supplier.reliability,
+            unitCost: winner.unitCost,
+            totalCost: winner.totalCost,
+            etaMinutes: winner.supplier.etaMinutes,
+            remainingMin: winner.supplier.etaMinutes,
+            quotes: quotes.map((q) => ({
+              name: q.supplier.name,
+              totalCost: q.totalCost,
+              etaMinutes: q.supplier.etaMinutes,
+              reliability: q.supplier.reliability,
+              score: q.score
+            })),
+            status: requiresApproval ? "awaiting_approval" : "in_transit",
+            requiresApproval,
+            createdAt: nowIso()
+          };
+
+          this.state.orders.unshift(order);
+          this.state.kpis.autoOrdersCount += 1;
+
+          const rationale = `Selected ${winner.supplier.name} (${(
+            winner.supplier.reliability * 100
+          ).toFixed(0)}% reliability, ${winner.supplier.etaMinutes}m ETA, $${winner.totalCost.toLocaleString()}) over ${
+            quotes[1].supplier.name
+          } ($${quotes[1].totalCost.toLocaleString()}, ${quotes[1].supplier.etaMinutes}m).`;
+
+          this.bus.publish("procurement.order", {
+            agent: this.id,
+            schema: "ProcurementOrderEvent",
+            orderId: order.id,
+            warehouseId: warehouse.id,
+            item,
+            quantity: orderQty,
+            totalCost: order.totalCost,
+            requiresApproval,
+            summary: `${requiresApproval ? "Approval needed" : "Auto-ordered"} ${orderQty} ${item} for ${
+              warehouse.name
+            } ($${order.totalCost.toLocaleString()}, ETA ${order.etaMinutes}m)`
+          });
+
+          commsAgent.logAudit({
+            agent: this.id,
+            action: requiresApproval ? "PO_HOLD_FOR_APPROVAL" : "PO_AUTO_PLACED",
+            title: `Procurement ${order.id}: ${orderQty} ${item}`,
+            reasoning: rationale,
+            inputs: { warehouse: warehouse.id, item, orderQty, capUsd: GUARDRAILS.AUTONOMOUS_ORDER_CAP_USD },
+            confidence: 0.91
+          });
+
+          if (requiresApproval) {
+            commsAgent.requestApproval({
+              kind: "procurement",
+              refId: order.id,
+              title: `High-Value Order ${order.id}: $${order.totalCost.toLocaleString()}`,
+              summary: `Order ${orderQty} units of ${item} from ${winner.supplier.name} to ${warehouse.name} exceeds autonomous cap ($${GUARDRAILS.AUTONOMOUS_ORDER_CAP_USD.toLocaleString()}).`,
+              riskScore: 0.35,
+              estimatedCost: order.totalCost,
+              reasoning: rationale,
+              inputs: { quotes: order.quotes },
+              confidence: 0.91
+            });
+          }
+          return order;
+        }
+
+        tickInboundOrders(simMinutesPerTick = 0.85, commsAgent) {
+          for (const order of this.state.orders) {
+            if (order.status !== "in_transit") continue;
+            order.remainingMin = Math.max(0, +(order.remainingMin - simMinutesPerTick * 1.4).toFixed(1));
+            if (order.remainingMin <= 0) {
+              order.status = "delivered";
+              const wh = this.state.warehouses.find((w) => w.id === order.warehouseId);
+              if (wh && wh.inventory[order.item]) {
+                wh.inventory[order.item].qty += order.quantity;
+              }
+              this.bus.publish("procurement.order", {
+                agent: this.id,
+                schema: "ProcurementOrderEvent",
+                event: "PO_DELIVERED",
+                orderId: order.id,
+                summary: `Inbound shipment ${order.id} delivered +${order.quantity} ${order.item} to ${wh ? wh.name : order.warehouseId}`
+              });
+              commsAgent.logAudit({
+                agent: this.id,
+                action: "PO_DELIVERED",
+                title: `Restocked ${wh ? wh.name : order.warehouseId}`,
+                reasoning: `Supplier ${order.supplierName} delivered ${order.quantity} units of ${order.item}.`,
+                inputs: { orderId: order.id },
+                confidence: 0.99
+              });
+            }
+          }
+        }
+      }
+
+      // Agent 8 (instantiated for Orchestrator): Human-in-the-Loop & Comms Agent
+      class CommsHITLAgent {
+        constructor(bus, state) {
+          this.id = "CommsHITLAgent";
+          this.role = "Generates plain-language alerts, approval gates & explainable audit trail";
+          this.tools = ["requestApproval", "resolveApproval", "logAudit"];
+          this.bus = bus;
+          this.state = state;
+        }
+
+        logAudit({ agent, action, title, reasoning, inputs, confidence }) {
+          const entry = {
+            id: uid("AUD"),
+            timestamp: nowIso(),
+            agent,
+            action,
+            title,
+            reasoning,
+            inputs,
+            confidence: confidence || 0.9
+          };
+          this.state.auditTrail.unshift(entry);
+          if (this.state.auditTrail.length > 100) this.state.auditTrail.length = 100;
+          return entry;
+        }
+
+        requestApproval({ kind, refId, title, summary, riskScore, estimatedCost, reasoning, inputs, confidence }) {
+          // Avoid duplicate pending approvals for same refId
+          if (this.state.approvals.some((a) => a.refId === refId && a.status === "pending")) return null;
+          const item = {
+            id: uid("APR"),
+            kind,
+            refId,
+            title,
+            summary,
+            riskScore: riskScore || 0,
+            estimatedCost: estimatedCost || 0,
+            reasoning,
+            inputs,
+            confidence: confidence || 0.88,
+            status: "pending",
+            createdAt: nowIso()
+          };
+          this.state.approvals.unshift(item);
+          this.bus.publish("comms.approval", {
+            agent: this.id,
+            schema: "CommsApprovalEvent",
+            approvalId: item.id,
+            kind,
+            title,
+            summary
+          });
+          return item;
+        }
+
+        resolveApproval(approvalId, decision, note = "") {
+          const item = this.state.approvals.find((a) => a.id === approvalId);
+          if (!item || item.status !== "pending") return null;
+          item.status = decision; // "approved" | "overridden" | "rejected"
+          item.resolvedAt = nowIso();
+
+          if (item.kind === "route_dispatch") {
+            const mission = this.state.missions.find((m) => m.id === item.refId);
+            const veh = mission ? this.state.vehicles.find((v) => v.id === mission.vehicleId) : null;
+            if (mission) {
+              if (decision === "approved" || decision === "overridden") {
+                mission.status = "en_route";
+                if (veh) veh.status = "en_route";
+              } else {
+                mission.status = "cancelled";
+                if (veh) {
+                  veh.status = "idle";
+                  veh.missionId = null;
+                  veh.cargo = null;
+                }
+                // Re-open shelter request so orchestrator can choose another option
+                const sh = this.state.shelters.find((s) => s.id === mission.shelterId);
+                const req = sh ? sh.requests.find((r) => r.id === mission.requestId) : null;
+                if (req) req.status = "pending";
+              }
+            }
+          } else if (item.kind === "procurement") {
+            const order = this.state.orders.find((o) => o.id === item.refId);
+            if (order) {
+              order.status = decision === "rejected" ? "cancelled" : "in_transit";
+            }
+          }
+
+          this.logAudit({
+            agent: this.id,
+            action: "HUMAN_" + decision.toUpperCase(),
+            title: `Human ${decision}: ${item.title}`,
+            reasoning: note || `Operator ${decision} high-risk/high-value decision (${item.refId}).`,
+            inputs: { approvalId, kind: item.kind, refId: item.refId },
+            confidence: 1.0
+          });
+
+          this.bus.publish("comms.approval", {
+            agent: this.id,
+            schema: "CommsApprovalEvent",
+            approvalId,
+            decision,
+            summary: `Operator ${decision.toUpperCase()} "${item.title}"`
+          });
+          return item;
+        }
+      }
+
+      // Agent 7: Dispatcher / Orchestrator Agent
+      class DispatcherOrchestratorAgent {
+        constructor(bus, state, agents) {
+          this.id = "DispatcherOrchestrator";
+          this.role = "Supervises swarm: sense -> plan -> act -> re-plan; resolves conflicts";
+          this.tools = ["matchDemandSupplyFleetRoute", "resolveConflicts", "callClaudeReasoning"];
+          this.bus = bus;
+          this.state = state;
+          this.agents = agents;
+          this.claudeApiKey = "";
+          this.lastReasoningMode = "Deterministic Heuristic";
+        }
+
+        setClaudeApiKey(key) {
+          this.claudeApiKey = (key || "").trim();
+        }
+
+        async reasonMission(contextSummary, fallbackObj) {
+          if (!this.claudeApiKey) {
+            this.lastReasoningMode = "Deterministic Heuristic";
+            return fallbackObj;
+          }
+          try {
+            const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+            const timer = controller ? setTimeout(() => controller.abort(), 7500) : null;
+            const res = await fetch("https://api.anthropic.com/v1/messages", {
+              method: "POST",
+              headers: {
+                "content-type": "application/json",
+                "x-api-key": this.claudeApiKey,
+                "anthropic-version": "2023-06-01",
+                "anthropic-dangerous-direct-browser-access": "true"
+              },
+              body: JSON.stringify({
+                model: "claude-sonnet-4-6",
+                max_tokens: 260,
+                system:
+                  "You are the ReliefSwarm Dispatcher Orchestrator. Return ONLY compact JSON with keys: reasoning (string, max 35 words), confidence (number 0.5-0.99).",
+                messages: [{ role: "user", content: contextSummary }]
+              }),
+              signal: controller ? controller.signal : undefined
+            });
+            if (timer) clearTimeout(timer);
+            if (!res.ok) throw new Error("Claude HTTP " + res.status);
+            const data = await res.json();
+            const text = (data.content && data.content[0] && data.content[0].text) || "";
+            const match = text.match(/\{[\s\S]*\}/);
+            if (match) {
+              const parsed = JSON.parse(match[0]);
+              this.lastReasoningMode = "Claude (claude-sonnet-4-6)";
+              return {
+                reasoning: parsed.reasoning || fallbackObj.reasoning,
+                confidence: typeof parsed.confidence === "number" ? parsed.confidence : fallbackObj.confidence
+              };
+            }
+          } catch (_err) {
+            // Fall back cleanly without interrupting dispatch
+          }
+          this.lastReasoningMode = "Deterministic Heuristic (Fallback)";
+          return fallbackObj;
+        }
+
+        async runCycle() {
+          this.state.tickCount += 1;
+          const { weatherAgent, fleetAgent, inventoryAgent, demandAgent, routeAgent, procurementAgent, commsAgent } =
+            this.agents;
+
+          // 1. SENSE
+          await weatherAgent.senseWeather(false);
+          fleetAgent.step(0.85, (mission, veh) => {
+            // Delivery completed
+            const sh = this.state.shelters.find((s) => s.id === mission.shelterId);
+            const req = sh ? sh.requests.find((r) => r.id === mission.requestId) : null;
+            if (req) req.status = "fulfilled";
+            this.state.kpis.deliveredUnits += mission.qty;
+            this.state.kpis.completedMissions += 1;
+
+            commsAgent.logAudit({
+              agent: this.id,
+              action: "MISSION_DELIVERED",
+              title: `Delivered ${mission.qty} ${mission.item} to ${sh ? sh.name : mission.shelterId}`,
+              reasoning: `${veh.name} completed safe route in ${mission.route.distanceKm} km.`,
+              inputs: { missionId: mission.id, vehicleId: veh.id },
+              confidence: 0.98
+            });
+          });
+
+          procurementAgent.tickInboundOrders(0.85, commsAgent);
+
+          // Live check for mid-trip hazard compromises
+          routeAgent.checkAndRerouteActiveMissions(commsAgent);
+
+          // 2. PLAN & RESOLVE INVENTORY SHORTAGES
+          const invScan = inventoryAgent.scan();
+          for (const alert of invScan.lowStockAlerts.slice(0, 2)) {
+            const wh = this.state.warehouses.find((w) => w.id === alert.warehouseId);
+            if (wh) procurementAgent.procureIfShort(wh, alert.item, alert.deficit, commsAgent);
+          }
+
+          const rankedDemands = demandAgent.rankAllPending(0.85);
+          if (rankedDemands.length === 0) return;
+
+          // 3. ACT — Match up to 2 top prioritized demands per cycle
+          let dispatchesThisCycle = 0;
+          for (const entry of rankedDemands) {
+            if (dispatchesThisCycle >= 2) break;
+            const { request, shelter, priorityScore } = entry;
+
+            // Find candidate warehouses with stock
+            const whCandidates = inventoryAgent.findBestWarehouseFor(request.item, request.qty, shelter);
+            if (whCandidates.length === 0) {
+              // Auto-procure at closest warehouse to shelter
+              const nearestWh = [...this.state.warehouses].sort(
+                (a, b) =>
+                  haversineKm(a.lat, a.lon, shelter.lat, shelter.lon) -
+                  haversineKm(b.lat, b.lon, shelter.lat, shelter.lon)
+              )[0];
+              procurementAgent.procureIfShort(nearestWh, request.item, request.qty, commsAgent);
+              continue;
+            }
+
+            // Pick best feasible (warehouse, idle vehicle, safe route) combo
+            let bestCombo = null;
+            for (const whCand of whCandidates) {
+              const wh = whCand.warehouse;
+              const idleVehicles = this.state.vehicles.filter(
+                (v) => v.status === "idle" && v.homeWarehouseId === wh.id && v.fuelPct >= 18
+              );
+              // Also allow idle drones from nearby bases if urgent
+              const candidateVehicles =
+                idleVehicles.length > 0
+                  ? idleVehicles
+                  : this.state.vehicles.filter((v) => v.status === "idle" && v.fuelPct >= 18);
+
+              for (const veh of candidateVehicles) {
+                const startWh = this.state.warehouses.find((w) => w.id === veh.homeWarehouseId) || wh;
+                if (startWh.inventory[request.item].qty < 15) continue;
+
+                const route = routeAgent.computeRoute(startWh.nodeId, shelter.nodeId, veh.type);
+                if (!route || !route.feasible) continue;
+
+                // Multi-objective fitness: lower ETA, lower risk, matching capacity, drone preference for critical small meds
+                const droneCriticalBonus =
+                  veh.type === "drone" && request.urgency === "critical" && request.qty <= veh.capacity ? 18 : 0;
+                const boatFloodBonus = veh.type === "boat" && this.state.disasterActive ? 10 : 0;
+                const fitScore =
+                  100 - route.etaMinutes * 2.1 - route.riskScore * 55 + droneCriticalBonus + boatFloodBonus;
+
+                if (!bestCombo || fitScore > bestCombo.fitScore) {
+                  bestCombo = { wh: startWh, veh, route, fitScore };
+                }
+              }
+            }
+
+            if (!bestCombo) continue;
+
+            const { wh, veh, route } = bestCombo;
+            const dispatchQty = Math.min(request.qty, veh.capacity, wh.inventory[request.item].qty);
+            if (dispatchQty <= 0) continue;
+
+            // Reserve stock
+            inventoryAgent.reserve(wh.id, request.item, dispatchQty);
+            request.status = "dispatched";
+
+            const requiresApproval = route.riskScore >= GUARDRAILS.HIGH_RISK_ROUTE_THRESHOLD;
+            const fallbackReasoning = {
+              reasoning: `Assigned ${veh.name} (${veh.type}) from ${wh.name} to ${shelter.name} with ${dispatchQty} ${
+                request.item
+              } (priority ${priorityScore}${request.fairnessApplied ? ", fairness-boosted" : ""}). Route ${
+                route.distanceKm
+              } km, ETA ${route.etaMinutes}m, risk ${(route.riskScore * 100).toFixed(0)}%.`,
+              confidence: +Math.max(0.68, 0.97 - route.riskScore * 0.35).toFixed(2)
+            };
+
+            const finalReason =
+              dispatchesThisCycle === 0 && this.claudeApiKey
+                ? await this.reasonMission(
+                    `Dispatch ${veh.name} (${veh.type}) carrying ${dispatchQty} ${request.item} from ${wh.name} to ${shelter.name}. Priority=${priorityScore}, ETA=${route.etaMinutes}m, Risk=${route.riskScore}.`,
+                    fallbackReasoning
+                  )
+                : fallbackReasoning;
+
+            const mission = {
+              id: uid("MSN"),
+              requestId: request.id,
+              shelterId: shelter.id,
+              shelterName: shelter.name,
+              warehouseId: wh.id,
+              warehouseName: wh.name,
+              vehicleId: veh.id,
+              vehicleName: veh.name,
+              vehicleType: veh.type,
+              item: request.item,
+              qty: dispatchQty,
+              priorityScore,
+              route,
+              progress: 0,
+              etaRemainingMin: route.etaMinutes,
+              rerouted: false,
+              status: requiresApproval ? "awaiting_approval" : "en_route",
+              reasoning: finalReason.reasoning,
+              confidence: finalReason.confidence,
+              createdAt: nowIso()
+            };
+
+            this.state.missions.unshift(mission);
+            veh.missionId = mission.id;
+            veh.cargo = `${dispatchQty} ${request.item}`;
+            veh.status = requiresApproval ? "awaiting_approval" : "en_route";
+
+            this.bus.publish("dispatch.mission", {
+              agent: this.id,
+              schema: "DispatchMissionEvent",
+              missionId: mission.id,
+              vehicleId: veh.id,
+              shelterId: shelter.id,
+              requiresApproval,
+              confidence: mission.confidence,
+              summary: `${requiresApproval ? "[HOLD: HIGH RISK] " : ""}Dispatched ${veh.name} -> ${
+                shelter.name
+              } (${dispatchQty} ${request.item}, ETA ${route.etaMinutes}m)`
+            });
+
+            commsAgent.logAudit({
+              agent: this.id,
+              action: requiresApproval ? "DISPATCH_HOLD_RISK" : "MISSION_DISPATCHED",
+              title: `${mission.id}: ${veh.name} -> ${shelter.name}`,
+              reasoning: finalReason.reasoning,
+              inputs: {
+                priorityScore,
+                fairnessApplied: request.fairnessApplied,
+                routeRisk: route.riskScore,
+                etaMinutes: route.etaMinutes,
+                avoidedHazards: route.avoidedHazards
+              },
+              confidence: finalReason.confidence
+            });
+
+            if (requiresApproval) {
+              commsAgent.requestApproval({
+                kind: "route_dispatch",
+                refId: mission.id,
+                title: `High-Risk Route ${mission.id} (${(route.riskScore * 100).toFixed(0)}% risk)`,
+                summary: `${veh.name} carrying ${dispatchQty} ${request.item} to ${shelter.name} crosses moderate hazard corridor (risk ${(
+                  route.riskScore * 100
+                ).toFixed(0)}% >= 45% threshold). Approve or override?`,
+                riskScore: route.riskScore,
+                estimatedCost: 0,
+                reasoning: finalReason.reasoning,
+                inputs: { pathNodes: route.pathNodes, avoidedHazards: route.avoidedHazards },
+                confidence: finalReason.confidence
+              });
+            }
+
+            dispatchesThisCycle++;
+          }
+        }
+      }
+
+      // ---------------------------------------------------------------------
+      // 5. SIMULATION CONTROLLER & DEMO TRIGGERS
+      // ---------------------------------------------------------------------
+      class ReliefSwarmEngine {
+        constructor() {
+          this.reset();
+        }
+
+        reset() {
+          this.bus = new AsyncEventBus();
+          this.state = createSeedState();
+          this.weatherAgent = new WeatherHazardAgent(this.bus, this.state);
+          this.fleetAgent = new FleetTrackingAgent(this.bus, this.state);
+          this.inventoryAgent = new InventoryAgent(this.bus, this.state);
+          this.demandAgent = new DemandAgent(this.bus, this.state);
+          this.routeAgent = new RouteSafetyAgent(this.bus, this.state);
+          this.procurementAgent = new ProcurementAgent(this.bus, this.state);
+          this.commsAgent = new CommsHITLAgent(this.bus, this.state);
+          this.orchestrator = new DispatcherOrchestratorAgent(this.bus, this.state, {
+            weatherAgent: this.weatherAgent,
+            fleetAgent: this.fleetAgent,
+            inventoryAgent: this.inventoryAgent,
+            demandAgent: this.demandAgent,
+            routeAgent: this.routeAgent,
+            procurementAgent: this.procurementAgent,
+            commsAgent: this.commsAgent
+          });
+          this.commsAgent.logAudit({
+            agent: "DispatcherOrchestrator",
+            action: "SWARM_INITIALIZED",
+            title: "ReliefSwarm Online (8 Agents Ready)",
+            reasoning: "Seeded 3 warehouses, 8 vehicles, 6 shelters/hospitals, 2 active hazard zones.",
+            inputs: { city: this.state.city },
+            confidence: 0.99
+          });
+        }
+
+        async step() {
+          await this.orchestrator.runCycle();
+        }
+
+        // Demo 1: Trigger Major Flood Disaster
+        async triggerDisaster() {
+          this.state.disasterActive = true;
+          this.weatherAgent.spawnHazard({
+            id: "HAZ-SURGE-" + (this.state.hazards.length + 1),
+            name: "Brays & I-45 Flash Flood Surge",
+            type: "flood",
+            severity: 0.91,
+            center: [29.742, -95.374],
+            radiusKm: 1.9,
+            description: "Severe levee overtopping closing central south-bound arterial highways."
+          });
+          this.weatherAgent.spawnHazard({
+            id: "HAZ-CLOSURE-" + (this.state.hazards.length + 1),
+            name: "I-10 East Corridor Washout",
+            type: "road_closure",
+            severity: 0.85,
+            center: [29.778, -95.324],
+            radiusKm: 1.25,
+            description: "Bridge structural inspection closure blocking heavy truck freight."
+          });
+
+          // Spike emergency demands
+          const bayouHosp = this.state.shelters.find((s) => s.id === "SH-1");
+          const southpark = this.state.shelters.find((s) => s.id === "SH-5");
+          const harbor = this.state.shelters.find((s) => s.id === "SH-4");
+
+          if (bayouHosp) {
+            bayouHosp.requests.push({
+              id: uid("REQ"),
+              item: "medicine",
+              qty: 60,
+              urgency: "critical",
+              peopleAffected: 290,
+              waitMinutes: 15,
+              status: "pending"
+            });
+          }
+          if (southpark) {
+            southpark.requests.push({
+              id: uid("REQ"),
+              item: "blankets",
+              qty: 180,
+              urgency: "critical",
+              peopleAffected: 260,
+              waitMinutes: 25,
+              status: "pending"
+            });
+          }
+          if (harbor) {
+            harbor.requests.push({
+              id: uid("REQ"),
+              item: "food",
+              qty: 140,
+              urgency: "high",
+              peopleAffected: 130,
+              waitMinutes: 28,
+              status: "pending"
+            });
+          }
+
+          await this.weatherAgent.senseWeather(true);
+          this.routeAgent.checkAndRerouteActiveMissions(this.commsAgent);
+          await this.orchestrator.runCycle();
+        }
+
+        // Demo 2: Dynamic Mid-Trip Road Block & Live Re-route
+        async simulateMidTripBlock() {
+          let targetMission = this.state.missions.find(
+            (m) => m.status === "en_route" && m.vehicleType === "truck" && m.route.coordinates.length >= 2
+          );
+          if (!targetMission) {
+            await this.orchestrator.runCycle();
+            targetMission = this.state.missions.find(
+              (m) => m.status === "en_route" && m.vehicleType === "truck" && m.route.coordinates.length >= 2
+            );
+          }
+          if (!targetMission) return null;
+
+          const coords = targetMission.route.coordinates;
+          const nextIdx = Math.min(
+            coords.length - 1,
+            Math.max(1, Math.ceil((targetMission.progress || 0.1) * (coords.length - 1)))
+          );
+          const blockPt = coords[nextIdx];
+
+          const hazard = this.weatherAgent.spawnHazard({
+            name: `Sudden Road Collapse (${targetMission.vehicleName} Path)`,
+            type: "road_closure",
+            severity: 0.93,
+            center: [blockPt[0], blockPt[1]],
+            radiusKm: 0.95,
+            description: `Flash sinkhole & downed utility lines directly ahead of ${targetMission.vehicleName}.`
+          });
+
+          const rerouted = this.routeAgent.checkAndRerouteActiveMissions(this.commsAgent);
+          return { hazard, rerouted };
+        }
+
+        // Demo 3: Critical Inventory Shortage -> Auto-Procurement & $15k Guardrail
+        async simulateShortage() {
+          const portWh = this.state.warehouses.find((w) => w.id === "WH-2");
+          const northWh = this.state.warehouses.find((w) => w.id === "WH-1");
+          const westWh = this.state.warehouses.find((w) => w.id === "WH-3");
+          if (portWh) {
+            portWh.inventory.medicine.qty = 8;
+            portWh.inventory.water.qty = 35;
+          }
+          if (northWh) northWh.inventory.medicine.qty = 10;
+          if (westWh) westWh.inventory.medicine.qty = 10;
+
+          const sh = this.state.shelters.find((s) => s.id === "SH-4");
+          if (sh) {
+            sh.requests.push({
+              id: uid("REQ"),
+              item: "medicine",
+              qty: 420,
+              urgency: "critical",
+              peopleAffected: 140,
+              waitMinutes: 30,
+              status: "pending"
+            });
+          }
+          // Force a surge bulk medicine order (> $15k cap) to demonstrate HITL guardrail
+          if (portWh) {
+            this.procurementAgent.procureIfShort(portWh, "medicine", 420, this.commsAgent);
+          }
+          await this.orchestrator.runCycle();
+        }
+      }
+
+      globalScope.ReliefSwarmCore = {
+        GUARDRAILS,
+        ITEM_UNIT_COSTS,
+        VEHICLE_SPECS,
+        ReliefSwarmEngine,
+        haversineKm
+      };
+    })(typeof window !== "undefined" ? window : globalThis);
+  </script>
+
+  <!-- ===================================================================== -->
+  <!-- PART 2: DOCS, ARCHITECTURE & FULL STACK BUNDLE DATA                   -->
+  <!-- ===================================================================== -->
+  <script id="reliefswarm-docs-data">
+    window.RELIEFSWARM_DOCS = {
+      mermaidDiagram: `flowchart TB
+  subgraph SENSING ["1. Sensing & Data Layer"]
+    OM["Open-Meteo Live Weather API"]
+    GPS["Fleet GPS Simulator (2s)"]
+    INV["Warehouse & Expiry Store"]
+    SHL["Shelter / Hospital Requests"]
+  end
+
+  subgraph AGENTS ["2. Specialized 8-Agent Swarm"]
+    A1["1. Weather & Hazard Agent"]
+    A2["2. Fleet Tracking Agent"]
+    A3["3. Inventory Agent"]
+    A4["4. Demand Agent (Fairness)"]
+    A5["5. Route Safety Agent (Dijkstra)"]
+    A6["6. Procurement Agent ($15k Cap)"]
+  end
+
+  BUS(("Typed Async Event Bus"))
+
+  subgraph CONTROL ["3. Reasoning & Guardrails"]
+    A7["7. Dispatcher / Orchestrator (Claude Sonnet 4.6 + Fallback)"]
+    A8["8. Comms & HITL Agent (Audit + Approval Queue)"]
+  end
+
+  UI["React + Tailwind + Leaflet Live Command Center"]
+
+  OM --> A1
+  GPS --> A2
+  INV --> A3
+  SHL --> A4
+  A1 <--> BUS
+  A2 <--> BUS
+  A3 <--> BUS
+  A4 <--> BUS
+  A5 <--> BUS
+  A6 <--> BUS
+  BUS <--> A7
+  A7 <--> A8
+  A8 --> UI
+  A5 --> UI
+  A2 --> UI`,
+      demoScript: [
+        { time: "0:00 – 0:35", title: "1. Hook & Live Situation Awareness", text: "Show the Houston Gulf Coast tactical map: 3 warehouses, 8 multi-modal vehicles (trucks, rescue boats, drones), 6 shelters/hospitals, and 2 active hazards with live Open-Meteo weather telemetry." },
+        { time: "0:35 – 1:15", title: "2. Trigger Disaster (Sense -> Plan -> Act)", text: "Click 'Trigger Disaster'. A severity-91% flood surge spawns over Buffalo Bayou & I-45. Watch Demand Agent prioritize Bayou General & remote Harbor Clinic with fairness boosts, and Dispatcher immediately launch Drones & Boats around flooded roads." },
+        { time: "1:15 – 1:55", title: "3. Live Dynamic Re-Routing", text: "Click 'Simulate Road Block'. A sinkhole spawns directly ahead of an active truck. Route Safety Agent detects the compromised segment mid-trip, recalculates a safe alternate corridor, updates the Leaflet polyline & ETA, and logs the explanation." },
+        { time: "1:55 – 2:35", title: "4. Shortage Handling & Guardrails", text: "Click 'Simulate Shortage'. Inventory drops below threshold; Procurement Agent compares 3 suppliers (GulfMed, LoneStar, RapidAir) and enforces the $15,000 autonomous cap — routing high-value orders & high-risk routes (>=45%) to the Human-in-the-Loop Approval Queue." },
+        { time: "2:35 – 3:00", title: "5. Explainability & Human Override", text: "Open the HITL Approval Queue, inspect the confidence score and inputs, click Approve/Override, and highlight the immutable Audit Trail." }
+      ],
+      pitchBullets: [
+        { label: "Impact", text: "Cuts emergency dispatch & re-routing latency from hours of manual radio/spreadsheet triage to under 2 seconds across trucks, boats, and medical drones." },
+        { label: "Fairness & Equity", text: "Built-in vulnerability & wait-time starvation multipliers guarantee remote clinics and under-resourced shelters are never crowded out by central hubs." },
+        { label: "Safety & Guardrails", text: "Hard-coded $15,000 autonomous procurement cap, >=45% route-risk human approval gate, and an immutable explainability audit trail on every decision." },
+        { label: "Resilience & Zero-Downtime", text: "Graceful deterministic heuristic fallbacks ensure dispatch never stalls if Open-Meteo or the Claude API is unreachable in disaster blackouts." },
+        { label: "Scalability", text: "Decoupled typed pub/sub event bus lets municipalities plug in real GPS feeds, OSRM road graphs, ERP stock APIs, and Redis Streams horizontally." }
+      ],
+      files: {
+        "README.md": `# ReliefSwarm — Autonomous Multi-Agent Disaster Relief Platform
+
+## Quickstart (< 5 commands)
+\`\`\`bash
+# Option A: Zero-install standalone MVP (already running in this file)
+open index.html
+
+# Option B: Full Python/FastAPI + Docker Compose stack
+cp .env.example .env
+docker compose up --build
+\`\`\`
+
+## Architecture
+- **Sense -> Plan -> Act -> Re-plan** loop across 8 specialized agents over a typed async event bus.
+- **Claude Reasoning (\`claude-sonnet-4-6\`)** with deterministic structured-JSON heuristic fallback.
+- **Guardrails**: $15,000 autonomous procurement cap, >= 0.45 route risk HITL approval gate, immutable audit log.`,
+        ".env.example": `ANTHROPIC_API_KEY=sk-ant-your-key-here
+CLAUDE_MODEL=claude-sonnet-4-6
+REDIS_URL=redis://redis:6379/0
+DATABASE_URL=sqlite:///./reliefswarm.db
+AUTONOMOUS_ORDER_CAP_USD=15000
+HIGH_RISK_ROUTE_THRESHOLD=0.45`,
+        "docker-compose.yml": `version: "3.9"
+services:
+  redis:
+    image: redis:7-alpine
+    ports: ["6379:6379"]
+  backend:
+    build: ./backend
+    env_file: .env
+    ports: ["8000:8000"]
+    depends_on: [redis]
+  frontend:
+    image: nginx:alpine
+    volumes:
+      - ./index.html:/usr/share/nginx/html/index.html:ro
+    ports: ["3000:80"]`,
+        "backend/schemas.py": `from pydantic import BaseModel, Field
+from typing import List, Literal, Optional
+
+class HazardPolygon(BaseModel):
+    id: str
+    name: str
+    type: Literal["flood", "wildfire", "road_closure"]
+    severity: float = Field(ge=0.0, le=1.0)
+    polygon: List[List[float]]
+
+class RouteComputed(BaseModel):
+    mission_id: str
+    vehicle_id: str
+    path_nodes: List[str]
+    eta_minutes: float
+    risk_score: float = Field(ge=0.0, le=1.0)
+    rerouted: bool = False
+
+class DispatchDecision(BaseModel):
+    mission_id: str
+    reasoning: str
+    confidence: float = Field(ge=0.0, le=1.0)
+    requires_human_approval: bool`,
+        "backend/main.py": `from fastapi import FastAPI, WebSocket
+import asyncio, os
+from anthropic import AsyncAnthropic
+
+app = FastAPI(title="ReliefSwarm API")
+client = AsyncAnthropic(api_key=os.getenv("ANTHROPIC_API_KEY"))
+
+@app.get("/health")
+async def health():
+    return {"status": "ok", "model": "claude-sonnet-4-6"}
+
+@app.websocket("/ws/swarm")
+async def swarm_ws(ws: WebSocket):
+    await ws.accept()
+    while True:
+        await ws.send_json({"type": "heartbeat", "status": "active"})
+        await asyncio.sleep(2)`
+      }
+    };
+  </script>
+
+  <!-- ===================================================================== -->
+  <!-- PART 3: REACT + TAILWIND + LEAFLET COMMAND CENTER UI                  -->
+  <!-- ===================================================================== -->
+  <script type="text/babel">
+    const { useState, useEffect, useRef, useMemo } = React;
+
+    // Minimal inline SVG icons to avoid external icon font failures
+    const Icon = ({ name, className = "w-4 h-4" }) => {
+      const paths = {
+        shield: <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />,
+        alert: <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M10.29 3.86L1.82 18a2 2 0 001.71 3h16.94a2 2 0 001.71-3L13.71 3.86a2 2 0 00-3.42 0zM12 9v4m0 4h.01" />,
+        play: <polygon points="5 3 19 12 5 21 5 3" strokeWidth={2} strokeLinejoin="round" />,
+        pause: <><rect x="6" y="4" width="4" height="16" strokeWidth={2} /><rect x="14" y="4" width="4" height="16" strokeWidth={2} /></>,
+        route: <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 20l-5.447-2.724A1 1 0 013 16.382V5.618a1 1 0 011.447-.894L9 7m0 13l6-3m-6 3V7m6 10l4.553 2.276A1 1 0 0021 18.382V7.618a1 1 0 00-.553-.894L15 4m0 13V4m0 0L9 7" />,
+        box: <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M21 16V8a2 2 0 00-1-1.73l-7-4a2 2 0 00-2 0l-7 4A2 2 0 003 8v8a2 2 0 001 1.73l7 4a2 2 0 002 0l7-4A2 2 0 0021 16z" />,
+        check: <polyline points="20 6 9 17 4 12" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" />,
+        x: <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M18 6L6 18M6 6l12 12" />,
+        book: <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 19.5A2.5 2.5 0 016.5 17H20M4 19.5A2.5 2.5 0 016.5 22H20V2H6.5A2.5 2.5 0 004 4.5v15z" />,
+        refresh: <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M23 4v6h-6M1 20v-6h6M3.51 9a9 9 0 0114.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0020.49 15" />,
+        key: <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 11-7.778 7.778 5.5 5.5 0 017.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4" />
+      };
+      return (
+        <svg className={className} fill="none" stroke="currentColor" viewBox="0 0 24 24">
+          {paths[name] || null}
+        </svg>
+      );
+    };
+
+    const AGENT_BADGE_COLORS = {
+      WeatherHazardAgent: "bg-sky-500/20 text-sky-300 border-sky-500/40",
+      FleetTrackingAgent: "bg-emerald-500/20 text-emerald-300 border-emerald-500/40",
+      InventoryAgent: "bg-indigo-500/20 text-indigo-300 border-indigo-500/40",
+      DemandAgent: "bg-amber-500/20 text-amber-300 border-amber-500/40",
+      RouteSafetyAgent: "bg-cyan-500/20 text-cyan-300 border-cyan-500/40",
+      ProcurementAgent: "bg-purple-500/20 text-purple-300 border-purple-500/40",
+      DispatcherOrchestrator: "bg-teal-500/20 text-teal-300 border-teal-500/40",
+      CommsHITLAgent: "bg-rose-500/20 text-rose-300 border-rose-500/40"
+    };
+
+    // -----------------------------------------------------------------------
+    // LEAFLET LIVE TACTICAL MAP COMPONENT
+    // -----------------------------------------------------------------------
+    function TacticalMap({ state, layers, selectedMissionId, onSelectMission }) {
+      const containerRef = useRef(null);
+      const mapRef = useRef(null);
+      const layerGroupsRef = useRef({});
+      const vehicleMarkersRef = useRef({});
+
+      useEffect(() => {
+        if (!containerRef.current || mapRef.current) return;
+        const map = L.map(containerRef.current, {
+          center: [29.7604, -95.362],
+          zoom: 12,
+          zoomControl: true
+        });
+
+        L.tileLayer("https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png", {
+          attribution: "&copy; OpenStreetMap &copy; CARTO",
+          maxZoom: 18
+        }).addTo(map);
+
+        layerGroupsRef.current = {
+          graph: L.layerGroup().addTo(map),
+          heatmap: L.layerGroup().addTo(map),
+          hazards: L.layerGroup().addTo(map),
+          routes: L.layerGroup().addTo(map),
+          sites: L.layerGroup().addTo(map),
+          vehicles: L.layerGroup().addTo(map)
+        };
+        mapRef.current = map;
+
+        return () => {
+          map.remove();
+          mapRef.current = null;
+        };
+      }, []);
+
+      // Sync static & dynamic overlays
+      useEffect(() => {
+        const map = mapRef.current;
+        if (!map) return;
+        const lg = layerGroupsRef.current;
+
+        // 1. Road & Waterway Graph
+        lg.graph.clearLayers();
+        if (layers.graph) {
+          const { nodes, edges } = state.graph;
+          edges.forEach((e) => {
+            const a = nodes[e.from];
+            const b = nodes[e.to];
+            L.polyline(
+              [[a.lat, a.lon], [b.lat, b.lon]],
+              {
+                color: e.mode === "water" ? "#0284c7" : "#334155",
+                weight: e.mode === "water" ? 2.5 : 1.5,
+                dashArray: e.mode === "water" ? "4 4" : undefined,
+                opacity: 0.65
+              }
+            ).addTo(lg.graph);
+          });
+        }
+
+        // 2. Supply Heatmap (Warehouses green surplus glow, Shelters red/amber deficit glow)
+        lg.heatmap.clearLayers();
+        if (layers.heatmap) {
+          state.warehouses.forEach((w) => {
+            const totalQty = Object.values(w.inventory).reduce((s, i) => s + i.qty, 0);
+            L.circle([w.lat, w.lon], {
+              radius: Math.min(2400, Math.max(850, totalQty * 0.9)),
+              color: "#10b981",
+              weight: 1,
+              fillColor: "#10b981",
+              fillOpacity: 0.14
+            }).addTo(lg.heatmap);
+          });
+          state.shelters.forEach((sh) => {
+            const pendingQty = sh.requests
+              .filter((r) => r.status === "pending")
+              .reduce((s, r) => s + r.qty, 0);
+            if (pendingQty > 0) {
+              L.circle([sh.lat, sh.lon], {
+                radius: Math.min(2200, Math.max(700, pendingQty * 6.5)),
+                color: "#f43f5e",
+                weight: 1,
+                fillColor: "#f43f5e",
+                fillOpacity: 0.18
+              }).addTo(lg.heatmap);
+            }
+          });
+        }
+
+        // 3. Hazard Polygons
+        lg.hazards.clearLayers();
+        if (layers.hazards) {
+          state.hazards
+            .filter((h) => h.active)
+            .forEach((h) => {
+              const color =
+                h.type === "flood" ? "#38bdf8" : h.type === "wildfire" ? "#f97316" : "#ef4444";
+              const poly = L.polygon(h.polygon, {
+                color,
+                weight: 2,
+                fillColor: color,
+                fillOpacity: 0.18 + h.severity * 0.22,
+                dashArray: h.type === "road_closure" ? "6 4" : undefined
+              }).addTo(lg.hazards);
+              poly.bindPopup(
+                `<div class="text-xs">
+                  <div class="font-bold text-rose-300">${h.name}</div>
+                  <div class="mt-1 text-slate-300">Type: ${h.type.toUpperCase()} | Severity: ${(h.severity * 100).toFixed(0)}%</div>
+                  <div class="mt-1 text-slate-400">${h.description}</div>
+                </div>`
+              );
+            });
+        }
+
+        // 4. Safe Routes
+        lg.routes.clearLayers();
+        if (layers.routes) {
+          state.missions
+            .filter((m) => m.status === "en_route" || m.status === "awaiting_approval")
+            .forEach((m) => {
+              const isSelected = m.id === selectedMissionId;
+              const color =
+                m.status === "awaiting_approval"
+                  ? "#f43f5e"
+                  : m.rerouted
+                  ? "#fbbf24"
+                  : m.vehicleType === "drone"
+                  ? "#a855f7"
+                  : m.vehicleType === "boat"
+                  ? "#38bdf8"
+                  : "#22d3ee";
+              const line = L.polyline(m.route.coordinates, {
+                color,
+                weight: isSelected ? 5 : 3,
+                opacity: isSelected ? 1 : 0.82,
+                dashArray: m.vehicleType === "drone" ? "6 6" : m.status === "awaiting_approval" ? "3 6" : undefined
+              }).addTo(lg.routes);
+              line.on("click", () => onSelectMission(m.id));
+              line.bindPopup(
+                `<div class="text-xs">
+                  <div class="font-bold text-cyan-300">${m.id} (${m.vehicleName})</div>
+                  <div>Cargo: ${m.qty} ${m.item} &rarr; ${m.shelterName}</div>
+                  <div>ETA: ${m.etaRemainingMin}m | Risk: ${(m.route.riskScore * 100).toFixed(0)}%</div>
+                  ${m.rerouted ? '<div class="text-amber-300 font-semibold mt-1">Dynamically Re-Routed</div>' : ""}
+                </div>`
+              );
+            });
+        }
+
+        // 5. Warehouses & Shelters
+        lg.sites.clearLayers();
+        state.warehouses.forEach((w) => {
+          const icon = L.divIcon({
+            className: "",
+            html: `<div style="background:#064e3b;border:2px solid #34d399;color:#ecfdf5;border-radius:6px;padding:2px 6px;font-size:10px;font-weight:700;white-space:nowrap;box-shadow:0 2px 8px rgba(0,0,0,0.6);">WH ${w.id.split("-")[1]}</div>`,
+            iconAnchor: [20, 10]
+          });
+          const invLines = Object.entries(w.inventory)
+            .map(([k, v]) => `<div>${k}: <b>${v.qty}</b> (exp ${v.expiryDays}d)</div>`)
+            .join("");
+          L.marker([w.lat, w.lon], { icon })
+            .addTo(lg.sites)
+            .bindPopup(`<div class="text-xs"><div class="font-bold text-emerald-300">${w.name}</div><div class="mt-1">${invLines}</div></div>`);
+        });
+
+        state.shelters.forEach((s) => {
+          const pending = s.requests.filter((r) => r.status === "pending");
+          const hasCrit = pending.some((r) => r.urgency === "critical");
+          const bg = pending.length === 0 ? "#1e293b" : hasCrit ? "#881337" : "#78350f";
+          const border = pending.length === 0 ? "#64748b" : hasCrit ? "#fb7185" : "#fbbf24";
+          const icon = L.divIcon({
+            className: "",
+            html: `<div style="background:${bg};border:2px solid ${border};color:#fff;border-radius:999px;padding:2px 7px;font-size:10px;font-weight:700;white-space:nowrap;box-shadow:0 2px 8px rgba(0,0,0,0.6);">${
+              s.type === "hospital" ? "H" : "S"
+            }${s.id.split("-")[1]}${pending.length > 0 ? " (" + pending.length + ")" : ""}</div>`,
+            iconAnchor: [18, 10]
+          });
+          const reqLines =
+            pending.length === 0
+              ? '<div class="text-emerald-300">All requests dispatched/fulfilled</div>'
+              : pending
+                  .map(
+                    (r) =>
+                      `<div>[${r.urgency.toUpperCase()}] ${r.qty} ${r.item} (score ${r.priorityScore || "-"})</div>`
+                  )
+                  .join("");
+          L.marker([s.lat, s.lon], { icon })
+            .addTo(lg.sites)
+            .bindPopup(
+              `<div class="text-xs">
+                <div class="font-bold text-amber-300">${s.name}</div>
+                <div class="text-slate-400">Occupancy: ${s.occupancy}/${s.capacity} ${
+                s.isRemoteOrVulnerable ? "| Vulnerable/Remote Priority" : ""
+              }</div>
+                <div class="mt-1">${reqLines}</div>
+              </div>`
+            );
+        });
+
+        // 6. Vehicles (smooth position update)
+        if (!layers.vehicles) {
+          lg.vehicles.clearLayers();
+          vehicleMarkersRef.current = {};
+        } else {
+          state.vehicles.forEach((v) => {
+            const badge = v.type === "truck" ? "TRK" : v.type === "boat" ? "BOT" : "DRN";
+            const color =
+              v.status === "en_route"
+                ? "#06b6d4"
+                : v.status === "awaiting_approval"
+                ? "#f43f5e"
+                : v.status === "returning"
+                ? "#a78bfa"
+                : "#475569";
+            const html = `<div style="display:flex;align-items:center;gap:3px;background:#0f172a;border:2px solid ${color};color:#f8fafc;border-radius:6px;padding:2px 5px;font-size:10px;font-weight:700;box-shadow:0 0 10px ${color}66;white-space:nowrap;">
+              <span style="color:${color}">${badge}</span>
+              <span>${v.id.split("-")[1]}</span>
+            </div>`;
+            const icon = L.divIcon({ className: "vehicle-marker-icon", html, iconAnchor: [24, 12] });
+
+            if (vehicleMarkersRef.current[v.id]) {
+              vehicleMarkersRef.current[v.id].setLatLng([v.lat, v.lon]).setIcon(icon);
+            } else {
+              const marker = L.marker([v.lat, v.lon], { icon, zIndexOffset: 500 }).addTo(lg.vehicles);
+              vehicleMarkersRef.current[v.id] = marker;
+            }
+            vehicleMarkersRef.current[v.id].bindPopup(
+              `<div class="text-xs">
+                <div class="font-bold text-cyan-300">${v.name} (${v.type.toUpperCase()})</div>
+                <div>Status: <b>${v.status}</b> | Fuel: ${v.fuelPct}% | Cap: ${v.capacity}</div>
+                ${v.cargo ? `<div class="text-emerald-300">Cargo: ${v.cargo}</div>` : ""}
+              </div>`
+            );
+          });
+        }
+      }, [state, layers, selectedMissionId]);
+
+      return <div ref={containerRef} className="w-full h-full rounded-lg overflow-hidden border border-slate-800" />;
+    }
+
+    // -----------------------------------------------------------------------
+    // DOCS, MERMAID ARCHITECTURE & FULL STACK BUNDLE MODAL
+    // -----------------------------------------------------------------------
+    function DocsModal({ onClose }) {
+      const [tab, setTab] = useState("arch");
+      const [activeFile, setActiveFile] = useState("README.md");
+      const [copied, setCopied] = useState(false);
+      const mermaidRef = useRef(null);
+
+      useEffect(() => {
+        if (tab === "arch" && mermaidRef.current && window.mermaid) {
+          try {
+            window.mermaid.initialize({ startOnLoad: false, theme: "dark" });
+            mermaidRef.current.removeAttribute("data-processed");
+            window.mermaid.run({ nodes: [mermaidRef.current] });
+          } catch (_e) {}
+        }
+      }, [tab]);
+
+      const copyText = (txt) => {
+        navigator.clipboard?.writeText(txt);
+        setCopied(true);
+        setTimeout(() => setCopied(false), 1500);
+      };
+
+      const downloadBundle = () => {
+        const blob = new Blob([JSON.stringify(window.RELIEFSWARM_DOCS.files, null, 2)], {
+          type: "application/json"
+        });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = "reliefswarm-project-files.json";
+        a.click();
+        URL.revokeObjectURL(url);
+      };
+
+      return (
+        <div className="fixed inset-0 z-[2000] bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="bg-slate-900 border border-slate-700 rounded-xl w-full max-w-5xl max-h-[90vh] flex flex-col shadow-2xl">
+            <div className="flex items-center justify-between px-5 py-3.5 border-b border-slate-800">
+              <div className="flex items-center gap-3">
+                <span className="text-cyan-400 font-bold text-lg">ReliefSwarm Architecture, Demo Script & Code Bundle</span>
+                <span className="text-xs px-2 py-0.5 rounded bg-cyan-500/15 text-cyan-300 border border-cyan-500/30">
+                  Single-File MVP + Exportable Backend
+                </span>
+              </div>
+              <button onClick={onClose} className="p-1.5 rounded-lg hover:bg-slate-800 text-slate-400 hover:text-white">
+                <Icon name="x" className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="flex gap-2 px-5 pt-3 border-b border-slate-800">
+              {[
+                ["arch", "Architecture & Flow"],
+                ["demo", "3-Min Demo & Pitch"],
+                ["files", "Backend & Docker Files"]
+              ].map(([id, label]) => (
+                <button
+                  key={id}
+                  onClick={() => setTab(id)}
+                  className={`px-3.5 py-2 text-xs font-semibold rounded-t-lg border-b-2 transition ${
+                    tab === id
+                      ? "border-cyan-400 text-cyan-300 bg-slate-800/60"
+                      : "border-transparent text-slate-400 hover:text-slate-200"
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+
+            <div className="flex-1 overflow-y-auto p-5 custom-scrollbar space-y-4">
+              {tab === "arch" && (
+                <div className="space-y-4">
+                  <div className="bg-slate-950 border border-slate-800 rounded-lg p-4 overflow-x-auto">
+                    <div ref={mermaidRef} className="mermaid text-xs">
+                      {window.RELIEFSWARM_DOCS.mermaidDiagram}
+                    </div>
+                  </div>
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
+                    <div className="bg-slate-800/50 border border-slate-700 rounded-lg p-3">
+                      <div className="font-semibold text-cyan-300 mb-1">Autonomous Loop (Sense &rarr; Plan &rarr; Act &rarr; Re-plan)</div>
+                      <p className="text-slate-300 leading-relaxed">
+                        Every 2 seconds, Weather &amp; Fleet agents ingest live conditions &amp; GPS streams. Route Safety runs Dijkstra over the multi-modal graph and triggers mid-trip re-routing on new hazards. Dispatcher matches ranked demand (with fairness boost) to inventory &amp; vehicles.
+                      </p>
+                    </div>
+                    <div className="bg-slate-800/50 border border-slate-700 rounded-lg p-3">
+                      <div className="font-semibold text-amber-300 mb-1">Safety Guardrails &amp; Fallbacks</div>
+                      <p className="text-slate-300 leading-relaxed">
+                        Orders &gt; $15,000 and routes with risk &ge; 45% pause in the Human-in-the-Loop Approval Queue. If Open-Meteo or Claude (`claude-sonnet-4-6`) fails, deterministic heuristics take over seamlessly with zero downtime.
+                      </p>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {tab === "demo" && (
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                  <div className="space-y-2.5">
+                    <h3 className="text-sm font-bold text-cyan-300">3-Minute Live Hackathon Demo Script</h3>
+                    {window.RELIEFSWARM_DOCS.demoScript.map((s, idx) => (
+                      <div key={idx} className="bg-slate-800/60 border border-slate-700 rounded-lg p-3">
+                        <div className="flex items-center justify-between text-xs font-semibold text-amber-300 mb-1">
+                          <span>{s.title}</span>
+                          <span className="font-mono text-slate-400">{s.time}</span>
+                        </div>
+                        <p className="text-xs text-slate-300 leading-relaxed">{s.text}</p>
+                      </div>
+                    ))}
+                  </div>
+                  <div className="space-y-2.5">
+                    <h3 className="text-sm font-bold text-emerald-300">5 Pitch Bullets (Impact, Scale &amp; Safety)</h3>
+                    {window.RELIEFSWARM_DOCS.pitchBullets.map((b, idx) => (
+                      <div key={idx} className="bg-slate-800/60 border border-slate-700 rounded-lg p-3">
+                        <div className="text-xs font-bold text-emerald-300 mb-0.5">{b.label}</div>
+                        <p className="text-xs text-slate-300 leading-relaxed">{b.text}</p>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {tab === "files" && (
+                <div className="space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap gap-1.5">
+                      {Object.keys(window.RELIEFSWARM_DOCS.files).map((fname) => (
+                        <button
+                          key={fname}
+                          onClick={() => setActiveFile(fname)}
+                          className={`px-2.5 py-1 text-xs font-mono rounded border ${
+                            activeFile === fname
+                              ? "bg-cyan-500/20 border-cyan-500 text-cyan-200"
+                              : "bg-slate-800 border-slate-700 text-slate-400 hover:text-white"
+                          }`}
+                        >
+                          {fname}
+                        </button>
+                      ))}
+                    </div>
+                    <div className="flex gap-2">
+                      <button
+                        onClick={() => copyText(window.RELIEFSWARM_DOCS.files[activeFile])}
+                        className="px-3 py-1 text-xs rounded bg-slate-800 hover:bg-slate-700 border border-slate-600 text-slate-200"
+                      >
+                        {copied ? "Copied!" : "Copy File"}
+                      </button>
+                      <button
+                        onClick={downloadBundle}
+                        className="px-3 py-1 text-xs rounded bg-cyan-600 hover:bg-cyan-500 text-white font-semibold"
+                      >
+                        Download Bundle (.json)
+                      </button>
+                    </div>
+                  </div>
+                  <pre className="bg-slate-950 border border-slate-800 rounded-lg p-4 text-xs font-mono text-slate-200 overflow-x-auto leading-relaxed">
+                    {window.RELIEFSWARM_DOCS.files[activeFile]}
+                  </pre>
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      );
+    }
+
+    // -----------------------------------------------------------------------
+    // MAIN COMMAND CENTER APPLICATION
+    // -----------------------------------------------------------------------
+    function App() {
+      const engineRef = useRef(null);
+      if (!engineRef.current) {
+        engineRef.current = new window.ReliefSwarmCore.ReliefSwarmEngine();
+      }
+
+      const [tick, setTick] = useState(0);
+      const [running, setRunning] = useState(true);
+      const [simSpeed, setSimSpeed] = useState(1);
+      const [activeTab, setActiveTab] = useState("feed");
+      const [agentFilter, setAgentFilter] = useState("ALL");
+      const [selectedMissionId, setSelectedMissionId] = useState(null);
+      const [showDocs, setShowDocs] = useState(false);
+      const [showKeyModal, setShowKeyModal] = useState(false);
+      const [claudeKey, setClaudeKey] = useState("");
+      const [bannerToast, setBannerToast] = useState(null);
+
+      const [layers, setLayers] = useState({
+        vehicles: true,
+        hazards: true,
+        routes: true,
+        heatmap: true,
+        graph: true
+      });
+
+      // Manual emergency request form state
+      const [reqForm, setReqForm] = useState({
+        shelterId: "SH-1",
+        item: "medicine",
+        qty: 65,
+        urgency: "critical"
+      });
+
+      const notify = (msg, tone = "cyan") => {
+        setBannerToast({ msg, tone });
+        setTimeout(() => setBannerToast(null), 4500);
+      };
+
+      const refreshUI = () => setTick((t) => t + 1);
+
+      // Initial cycle + 2s live GPS / swarm tick
+      useEffect(() => {
+        let mounted = true;
+        engineRef.current.step().then(() => {
+          if (mounted) refreshUI();
+        });
+        const intervalMs = simSpeed === 2 ? 1100 : 2000;
+        const timer = setInterval(async () => {
+          if (!running) return;
+          await engineRef.current.step();
+          if (mounted) refreshUI();
+        }, intervalMs);
+
+        return () => {
+          mounted = false;
+          clearInterval(timer);
+        };
+      }, [running, simSpeed]);
+
+      const engine = engineRef.current;
+      const state = engine.state;
+      const messages = engine.bus.messageLog;
+
+      const pendingApprovals = state.approvals.filter((a) => a.status === "pending");
+      const activeMissions = state.missions.filter((m) => m.status === "en_route" || m.status === "awaiting_approval");
+      const pendingRequests = state.shelters.reduce(
+        (acc, s) => acc + s.requests.filter((r) => r.status === "pending").length,
+        0
+      );
+
+      const handleTriggerDisaster = async () => {
+        await engine.triggerDisaster();
+        refreshUI();
+        notify("DISASTER TRIGGERED: Flood surge + road washouts spawned. Swarm re-planning!", "rose");
+      };
+
+      const handleMidTripBlock = async () => {
+        const res = await engine.simulateMidTripBlock();
+        refreshUI();
+        if (res && res.rerouted && res.rerouted.length > 0) {
+          setSelectedMissionId(res.rerouted[0].id);
+          notify(`DYNAMIC RE-ROUTE: ${res.rerouted[0].vehicleName} avoided road collapse!`, "amber");
+        } else {
+          notify("Road closure spawned — active trucks checking alternate safe corridors.", "amber");
+        }
+      };
+
+      const handleShortage = async () => {
+        await engine.simulateShortage();
+        setActiveTab("missions");
+        refreshUI();
+        notify("SHORTAGE DETECTED: Procurement Agent comparing suppliers & placing PO!", "purple");
+      };
+
+      const handleReset = async () => {
+        engine.reset();
+        engine.orchestrator.setClaudeApiKey(claudeKey);
+        await engine.step();
+        setSelectedMissionId(null);
+        refreshUI();
+        notify("Simulation reset to baseline seed state.", "cyan");
+      };
+
+      const handleApproval = (id, decision) => {
+        engine.commsAgent.resolveApproval(id, decision);
+        refreshUI();
+        notify(`Operator ${decision.toUpperCase()} action logged to audit trail.`, "emerald");
+      };
+
+      const handleAddRequest = async (e) => {
+        e.preventDefault();
+        const sh = state.shelters.find((s) => s.id === reqForm.shelterId);
+        if (!sh) return;
+        sh.requests.push({
+          id: "REQ-" + Math.floor(1000 + Math.random() * 8999),
+          item: reqForm.item,
+          qty: Number(reqForm.qty) || 50,
+          urgency: reqForm.urgency,
+          peopleAffected: sh.occupancy,
+          waitMinutes: 12,
+          status: "pending"
+        });
+        await engine.step();
+        refreshUI();
+        notify(`Added ${reqForm.urgency} request for ${sh.name}`, "cyan");
+      };
+
+      const filteredMessages = useMemo(() => {
+        if (agentFilter === "ALL") return messages;
+        return messages.filter((m) => m.agent === agentFilter);
+      }, [messages, agentFilter, tick]);
+
+      const selectedMission = state.missions.find((m) => m.id === selectedMissionId);
+
+      return (
+        <div className="h-screen flex flex-col bg-[#070b14] text-slate-100 overflow-hidden">
+          {/* TOP COMMAND HEADER */}
+          <header className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 bg-slate-900/95 border-b border-slate-800 shrink-0">
+            <div className="flex items-center gap-3">
+              <div className="relative flex items-center justify-center w-9 h-9 rounded-lg bg-cyan-500/15 border border-cyan-500/40 text-cyan-400">
+                <Icon name="shield" className="w-5 h-5" />
+                {running && (
+                  <span className="absolute -top-1 -right-1 w-2.5 h-2.5 rounded-full bg-emerald-400 pulse-ring" />
+                )}
+              </div>
+              <div>
+                <div className="flex items-center gap-2">
+                  <h1 className="font-bold text-base tracking-tight text-white">ReliefSwarm</h1>
+                  <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-slate-800 text-cyan-300 border border-slate-700">
+                    8-AGENT SWARM
+                  </span>
+                  {state.disasterActive && (
+                    <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-rose-500/25 text-rose-300 border border-rose-500/50 animate-pulse">
+                      DISASTER SURGE ACTIVE
+                    </span>
+                  )}
+                </div>
+                <div className="text-[11px] text-slate-400 flex items-center gap-2">
+                  <span>{state.city}</span>
+                  <span>&bull;</span>
+                  <span className="text-sky-300">
+                    {state.weather.condition} ({state.weather.precipitationMm}mm, {state.weather.windSpeedKmh} km/h wind)
+                  </span>
+                  <span className="hidden md:inline text-slate-500">[{state.weather.source}]</span>
+                </div>
+              </div>
+            </div>
+
+            {/* DEMO ACTION CONTROLS */}
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                onClick={handleTriggerDisaster}
+                className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold shadow-lg shadow-rose-900/40 transition"
+              >
+                <Icon name="alert" className="w-3.5 h-3.5" />
+                Trigger Disaster
+              </button>
+              <button
+                onClick={handleMidTripBlock}
+                className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-amber-600/90 hover:bg-amber-500 text-white text-xs font-semibold transition"
+              >
+                <Icon name="route" className="w-3.5 h-3.5" />
+                Road Block (Re-route)
+              </button>
+              <button
+                onClick={handleShortage}
+                className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-purple-600/90 hover:bg-purple-500 text-white text-xs font-semibold transition"
+              >
+                <Icon name="box" className="w-3.5 h-3.5" />
+                Shortage (Auto-PO)
+              </button>
+
+              <div className="h-5 w-px bg-slate-700 mx-0.5" />
+
+              <button
+                onClick={() => setRunning((r) => !r)}
+                className={`flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-semibold border transition ${
+                  running
+                    ? "bg-emerald-500/15 border-emerald-500/40 text-emerald-300"
+                    : "bg-slate-800 border-slate-700 text-slate-300"
+                }`}
+              >
+                <Icon name={running ? "pause" : "play"} className="w-3.5 h-3.5" />
+                {running ? "Live 2s" : "Paused"}
+              </button>
+              <button
+                onClick={() => setSimSpeed((s) => (s === 1 ? 2 : 1))}
+                className="px-2 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-mono text-cyan-300"
+                title="Toggle Simulation Speed"
+              >
+                {simSpeed}x
+              </button>
+              <button
+                onClick={() => setShowKeyModal(true)}
+                className={`flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs border transition ${
+                  claudeKey
+                    ? "bg-teal-500/20 border-teal-500/50 text-teal-300"
+                    : "bg-slate-800 hover:bg-slate-700 border-slate-700 text-slate-300"
+                }`}
+                title="Configure Claude API (claude-sonnet-4-6) or Heuristic Fallback"
+              >
+                <Icon name="key" className="w-3.5 h-3.5" />
+                {claudeKey ? "Claude Sonnet 4.6" : "Heuristic Mode"}
+              </button>
+              <button
+                onClick={() => setShowDocs(true)}
+                className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs text-slate-200"
+              >
+                <Icon name="book" className="w-3.5 h-3.5" />
+                Docs &amp; Script
+              </button>
+              <button
+                onClick={handleReset}
+                className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-300"
+                title="Reset Simulation"
+              >
+                <Icon name="refresh" className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </header>
+
+          {/* TOAST NOTIFICATION */}
+          {bannerToast && (
+            <div
+              className={`px-4 py-1.5 text-xs font-semibold text-center border-b ${
+                bannerToast.tone === "rose"
+                  ? "bg-rose-950/90 border-rose-700 text-rose-200"
+                  : bannerToast.tone === "amber"
+                  ? "bg-amber-950/90 border-amber-700 text-amber-200"
+                  : bannerToast.tone === "purple"
+                  ? "bg-purple-950/90 border-purple-700 text-purple-200"
+                  : "bg-cyan-950/90 border-cyan-700 text-cyan-200"
+              }`}
+            >
+              {bannerToast.msg}
+            </div>
+          )}
+
+          {/* KPI TELEMETRY BAR */}
+          <div className="grid grid-cols-3 sm:grid-cols-6 gap-2 px-4 py-2 bg-slate-900/50 border-b border-slate-800/80 shrink-0">
+            {[
+              ["Active Hazards", state.hazards.filter((h) => h.active).length, "text-rose-400"],
+              ["En-Route Fleet", `${state.vehicles.filter((v) => v.status === "en_route").length} / 8`, "text-cyan-400"],
+              ["Pending Requests", pendingRequests, "text-amber-400"],
+              ["Active Missions", activeMissions.length, "text-emerald-400"],
+              ["HITL Approvals", pendingApprovals.length, pendingApprovals.length > 0 ? "text-rose-400 animate-pulse" : "text-slate-400"],
+              ["Units Delivered", `${state.kpis.deliveredUnits} (${state.kpis.reroutesCount} reroutes)`, "text-teal-300"]
+            ].map(([label, val, cls]) => (
+              <div key={label} className="bg-slate-900/80 border border-slate-800 rounded-md px-3 py-1.5">
+                <div className="text-[10px] uppercase tracking-wider text-slate-400">{label}</div>
+                <div className={`text-sm font-bold font-mono ${cls}`}>{val}</div>
+              </div>
+            ))}
+          </div>
+
+          {/* MAIN WORKSPACE: MAP + RIGHT SWARM SIDEBAR */}
+          <div className="flex-1 grid grid-cols-1 lg:grid-cols-12 gap-3 p-3 min-h-0 overflow-hidden">
+            {/* LEFT: LIVE TACTICAL MAP */}
+            <div className="lg:col-span-7 flex flex-col min-h-[340px] relative">
+              {/* Layer Filter Pills */}
+              <div className="flex flex-wrap items-center justify-between gap-2 mb-2 shrink-0">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {[
+                    ["vehicles", "Vehicles (2s)"],
+                    ["hazards", "Hazards"],
+                    ["routes", "Safe Routes"],
+                    ["heatmap", "Supply Heatmap"],
+                    ["graph", "City Graph"]
+                  ].map(([key, label]) => (
+                    <button
+                      key={key}
+                      onClick={() => setLayers((l) => ({ ...l, [key]: !l[key] }))}
+                      className={`px-2.5 py-1 rounded-full text-[11px] font-medium border transition ${
+                        layers[key]
+                          ? "bg-cyan-500/20 border-cyan-500/50 text-cyan-200"
+                          : "bg-slate-900 border-slate-700 text-slate-500"
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+                <div className="text-[11px] text-slate-400 font-mono">
+                  Tick #{state.tickCount} &bull; {engine.orchestrator.lastReasoningMode}
+                </div>
+              </div>
+
+              <div className="flex-1 relative min-h-0">
+                <TacticalMap
+                  state={state}
+                  layers={layers}
+                  selectedMissionId={selectedMissionId}
+                  onSelectMission={(id) => {
+                    setSelectedMissionId(id);
+                    setActiveTab("missions");
+                  }}
+                />
+
+                {/* Map Legend Overlay */}
+                <div className="absolute bottom-3 left-3 z-[800] bg-slate-950/90 border border-slate-800 rounded-lg px-3 py-2 text-[10px] text-slate-300 space-y-1 pointer-events-none">
+                  <div className="flex items-center gap-2"><span className="w-2.5 h-2.5 rounded-sm bg-emerald-500 inline-block" /> Warehouse (Green Heat = Surplus)</div>
+                  <div className="flex items-center gap-2"><span className="w-2.5 h-2.5 rounded-full bg-rose-500 inline-block" /> Shelter/Hospital (Red Heat = Deficit)</div>
+                  <div className="flex items-center gap-2"><span className="w-4 h-0.5 bg-cyan-400 inline-block" /> Road Route &nbsp; <span className="w-4 h-0.5 bg-amber-400 inline-block" /> Re-Routed &nbsp; <span className="w-4 h-0.5 bg-purple-400 inline-block" /> Drone</div>
+                </div>
+              </div>
+
+              {/* Selected Mission Explainability Bar */}
+              {selectedMission && (
+                <div className="mt-2 bg-slate-900 border border-cyan-500/40 rounded-lg p-2.5 text-xs flex items-start justify-between gap-3 shrink-0">
+                  <div>
+                    <div className="font-bold text-cyan-300">
+                      Explainability Inspector — {selectedMission.id} ({selectedMission.vehicleName})
+                    </div>
+                    <p className="text-slate-300 mt-0.5">{selectedMission.reasoning}</p>
+                    <div className="text-[11px] text-slate-400 mt-1 font-mono">
+                      Path: {selectedMission.route.pathNodes.join(" -> ")} | Risk:{" "}
+                      {(selectedMission.route.riskScore * 100).toFixed(0)}% | Confidence:{" "}
+                      {(selectedMission.confidence * 100).toFixed(0)}%
+                    </div>
+                  </div>
+                  <button onClick={() => setSelectedMissionId(null)} className="text-slate-400 hover:text-white">
+                    <Icon name="x" className="w-4 h-4" />
+                  </button>
+                </div>
+              )}
+            </div>
+
+            {/* RIGHT: SWARM SIDE PANELS */}
+            <div className="lg:col-span-5 flex flex-col bg-slate-900/90 border border-slate-800 rounded-xl min-h-0 overflow-hidden">
+              {/* Sidebar Navigation Tabs */}
+              <div className="grid grid-cols-4 border-b border-slate-800 shrink-0 bg-slate-950/60">
+                {[
+                  ["feed", "Swarm Feed"],
+                  ["missions", `Missions (${activeMissions.length})`],
+                  ["approvals", `HITL (${pendingApprovals.length})`],
+                  ["assets", "Fleet & Supply"]
+                ].map(([id, label]) => (
+                  <button
+                    key={id}
+                    onClick={() => setActiveTab(id)}
+                    className={`py-2.5 px-2 text-xs font-semibold border-b-2 transition relative ${
+                      activeTab === id
+                        ? "border-cyan-400 text-cyan-300 bg-slate-900"
+                        : "border-transparent text-slate-400 hover:text-slate-200"
+                    }`}
+                  >
+                    {label}
+                    {id === "approvals" && pendingApprovals.length > 0 && (
+                      <span className="ml-1 inline-block w-2 h-2 rounded-full bg-rose-500 animate-ping" />
+                    )}
+                  </button>
+                ))}
+              </div>
+
+              {/* TAB CONTENT */}
+              <div className="flex-1 overflow-y-auto p-3 space-y-3 custom-scrollbar min-h-0">
+                {/* TAB 1: AGENT ACTIVITY FEED */}
+                {activeTab === "feed" && (
+                  <>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-semibold text-slate-400">Typed Event Bus Stream</span>
+                      <select
+                        value={agentFilter}
+                        onChange={(e) => setAgentFilter(e.target.value)}
+                        className="bg-slate-950 border border-slate-700 rounded px-2 py-1 text-xs text-slate-200"
+                      >
+                        <option value="ALL">All 8 Agents</option>
+                        {Object.keys(AGENT_BADGE_COLORS).map((a) => (
+                          <option key={a} value={a}>{a}</option>
+                        ))}
+                      </select>
+                    </div>
+                    <div className="space-y-2">
+                      {filteredMessages.slice(0, 40).map((m) => (
+                        <div key={m.id} className="bg-slate-950/80 border border-slate-800 rounded-lg p-2.5 text-xs">
+                          <div className="flex items-center justify-between gap-2 mb-1">
+                            <span
+                              className={`px-1.5 py-0.5 rounded text-[10px] font-semibold border ${
+                                AGENT_BADGE_COLORS[m.agent] || "bg-slate-800 text-slate-300 border-slate-700"
+                              }`}
+                            >
+                              {m.agent}
+                            </span>
+                            <span className="text-[10px] font-mono text-slate-500">
+                              {m.schema} &bull; {m.timestamp.slice(11, 19)}
+                            </span>
+                          </div>
+                          <div className="text-slate-200 leading-snug">
+                            {m.payload.summary || JSON.stringify(m.payload)}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </>
+                )}
+
+                {/* TAB 2: MISSIONS & PROCUREMENT ORDERS */}
+                {activeTab === "missions" && (
+                  <div className="space-y-4">
+                    <div>
+                      <h3 className="text-xs font-bold uppercase tracking-wider text-cyan-300 mb-2">
+                        Active &amp; Recent Dispatch Missions
+                      </h3>
+                      <div className="space-y-2">
+                        {state.missions.slice(0, 12).map((m) => (
+                          <div
+                            key={m.id}
+                            onClick={() => setSelectedMissionId(m.id)}
+                            className={`cursor-pointer bg-slate-950/80 border rounded-lg p-2.5 text-xs transition ${
+                              selectedMissionId === m.id
+                                ? "border-cyan-400"
+                                : "border-slate-800 hover:border-slate-700"
+                            }`}
+                          >
+                            <div className="flex items-center justify-between">
+                              <span className="font-bold text-white">
+                                {m.vehicleName} &rarr; {m.shelterName}
+                              </span>
+                              <span
+                                className={`px-1.5 py-0.5 rounded text-[10px] font-bold uppercase ${
+                                  m.status === "completed"
+                                    ? "bg-emerald-500/20 text-emerald-300"
+                                    : m.status === "awaiting_approval"
+                                    ? "bg-rose-500/20 text-rose-300"
+                                    : m.rerouted
+                                    ? "bg-amber-500/20 text-amber-300"
+                                    : "bg-cyan-500/20 text-cyan-300"
+                                }`}
+                              >
+                                {m.rerouted && m.status === "en_route" ? "RE-ROUTED" : m.status}
+                              </span>
+                            </div>
+                            <div className="mt-1 flex items-center justify-between text-slate-300">
+                              <span>
+                                {m.qty} {m.item} (from {m.warehouseName})
+                              </span>
+                              <span className="font-mono text-cyan-300">
+                                {m.status === "completed" ? "Delivered" : `ETA ${m.etaRemainingMin}m`}
+                              </span>
+                            </div>
+                            <div className="w-full h-1.5 bg-slate-800 rounded-full mt-2 overflow-hidden">
+                              <div
+                                className={`h-full transition-all ${
+                                  m.status === "completed" ? "bg-emerald-400" : "bg-cyan-400"
+                                }`}
+                                style={{ width: `${Math.round((m.progress || 0) * 100)}%` }}
+                              />
+                            </div>
+                            <div className="mt-1.5 text-[11px] text-slate-400">{m.reasoning}</div>
+                            <div className="mt-1 text-[10px] font-mono text-slate-500">
+                              Risk: {(m.route.riskScore * 100).toFixed(0)}% | Confidence:{" "}
+                              {(m.confidence * 100).toFixed(0)}% | Priority Score: {m.priorityScore}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div>
+                      <h3 className="text-xs font-bold uppercase tracking-wider text-purple-300 mb-2">
+                        Autonomous Procurement Orders (Cap: $15,000)
+                      </h3>
+                      {state.orders.length === 0 ? (
+                        <div className="text-xs text-slate-500 bg-slate-950/60 border border-slate-800 rounded-lg p-3">
+                          All warehouses currently above reorder thresholds. Click "Shortage (Auto-PO)" to test.
+                        </div>
+                      ) : (
+                        <div className="space-y-2">
+                          {state.orders.slice(0, 8).map((o) => (
+                            <div key={o.id} className="bg-slate-950/80 border border-slate-800 rounded-lg p-2.5 text-xs">
+                              <div className="flex items-center justify-between">
+                                <span className="font-bold text-purple-300">
+                                  {o.id}: {o.quantity} {o.item} &rarr; {o.warehouseName}
+                                </span>
+                                <span className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-purple-500/20 text-purple-200 uppercase">
+                                  {o.status}
+                                </span>
+                              </div>
+                              <div className="text-slate-300 mt-1">
+                                Supplier: <b>{o.supplierName}</b> (${o.totalCost.toLocaleString()}, ETA{" "}
+                                {o.status === "delivered" ? "Arrived" : o.remainingMin + "m"})
+                              </div>
+                              <div className="text-[10px] text-slate-400 mt-1 font-mono">
+                                Quotes compared:{" "}
+                                {o.quotes.map((q) => `${q.name} ($${q.totalCost.toLocaleString()}, ${q.etaMinutes}m)`).join(" | ")}
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                )}
+
+                {/* TAB 3: HUMAN-IN-THE-LOOP APPROVAL QUEUE & AUDIT TRAIL */}
+                {activeTab === "approvals" && (
+                  <div className="space-y-4">
+                    <div>
+                      <h3 className="text-xs font-bold uppercase tracking-wider text-rose-300 mb-2">
+                        Pending Human Approvals ({pendingApprovals.length})
+                      </h3>
+                      {pendingApprovals.length === 0 ? (
+                        <div className="text-xs text-slate-400 bg-slate-950/60 border border-slate-800 rounded-lg p-3">
+                          No high-risk routes (&ge;45% risk) or orders (&gt;$15,000) awaiting approval right now.
+                        </div>
+                      ) : (
+                        <div className="space-y-2.5">
+                          {pendingApprovals.map((a) => (
+                            <div key={a.id} className="bg-rose-950/30 border border-rose-500/50 rounded-lg p-3 text-xs">
+                              <div className="font-bold text-rose-200">{a.title}</div>
+                              <p className="text-slate-200 mt-1">{a.summary}</p>
+                              <div className="mt-1.5 p-2 rounded bg-slate-950/80 text-[11px] text-slate-300">
+                                <span className="text-cyan-300 font-semibold">Agent Reasoning: </span>
+                                {a.reasoning}
+                                <span className="ml-2 font-mono text-emerald-300">
+                                  ({(a.confidence * 100).toFixed(0)}% conf)
+                                </span>
+                              </div>
+                              <div className="flex gap-2 mt-2.5">
+                                <button
+                                  onClick={() => handleApproval(a.id, "approved")}
+                                  className="flex-1 flex items-center justify-center gap-1 py-1.5 rounded bg-emerald-600 hover:bg-emerald-500 text-white font-semibold"
+                                >
+                                  <Icon name="check" className="w-3.5 h-3.5" /> Approve
+                                </button>
+                                <button
+                                  onClick={() => handleApproval(a.id, "overridden")}
+                                  className="flex-1 py-1.5 rounded bg-amber-600 hover:bg-amber-500 text-white font-semibold"
+                                >
+                                  Override &amp; Force
+                                </button>
+                                <button
+                                  onClick={() => handleApproval(a.id, "rejected")}
+                                  className="px-3 py-1.5 rounded bg-slate-800 hover:bg-rose-700 text-slate-200 font-semibold"
+                                >
+                                  Reject
+                                </button>
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+
+                    <div>
+                      <h3 className="text-xs font-bold uppercase tracking-wider text-slate-300 mb-2">
+                        Explainable Audit Trail
+                      </h3>
+                      <div className="space-y-2">
+                        {state.auditTrail.slice(0, 20).map((entry) => (
+                          <div key={entry.id} className="bg-slate-950/80 border border-slate-800 rounded-lg p-2.5 text-xs">
+                            <div className="flex items-center justify-between">
+                              <span className="font-semibold text-cyan-300">{entry.title}</span>
+                              <span className="text-[10px] font-mono text-emerald-300">
+                                {(entry.confidence * 100).toFixed(0)}% conf
+                              </span>
+                            </div>
+                            <p className="text-slate-300 mt-1">{entry.reasoning}</p>
+                            <div className="text-[10px] font-mono text-slate-500 mt-1">
+                              {entry.agent} &bull; {entry.action} &bull; {entry.timestamp.slice(11, 19)}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                {/* TAB 4: FLEET, WAREHOUSES, SHELTERS & MANUAL REQUEST */}
+                {activeTab === "assets" && (
+                  <div className="space-y-4 text-xs">
+                    {/* Add Emergency Request Form */}
+                    <form
+                      onSubmit={handleAddRequest}
+                      className="bg-slate-950/80 border border-slate-800 rounded-lg p-3 space-y-2"
+                    >
+                      <div className="font-bold text-amber-300">Inject Shelter / Hospital Request</div>
+                      <div className="grid grid-cols-2 gap-2">
+                        <select
+                          value={reqForm.shelterId}
+                          onChange={(e) => setReqForm({ ...reqForm, shelterId: e.target.value })}
+                          className="bg-slate-900 border border-slate-700 rounded px-2 py-1 text-xs"
+                        >
+                          {state.shelters.map((s) => (
+                            <option key={s.id} value={s.id}>{s.name}</option>
+                          ))}
+                        </select>
+                        <select
+                          value={reqForm.item}
+                          onChange={(e) => setReqForm({ ...reqForm, item: e.target.value })}
+                          className="bg-slate-900 border border-slate-700 rounded px-2 py-1 text-xs"
+                        >
+                          {Object.keys(window.ReliefSwarmCore.ITEM_UNIT_COSTS).map((k) => (
+                            <option key={k} value={k}>{k}</option>
+                          ))}
+                        </select>
+                        <input
+                          type="number"
+                          min="10"
+                          max="600"
+                          value={reqForm.qty}
+                          onChange={(e) => setReqForm({ ...reqForm, qty: e.target.value })}
+                          className="bg-slate-900 border border-slate-700 rounded px-2 py-1 text-xs"
+                        />
+                        <select
+                          value={reqForm.urgency}
+                          onChange={(e) => setReqForm({ ...reqForm, urgency: e.target.value })}
+                          className="bg-slate-900 border border-slate-700 rounded px-2 py-1 text-xs"
+                        >
+                          <option value="critical">Critical</option>
+                          <option value="high">High</option>
+                          <option value="medium">Medium</option>
+                        </select>
+                      </div>
+                      <button
+                        type="submit"
+                        className="w-full py-1.5 rounded bg-cyan-600 hover:bg-cyan-500 text-white font-semibold"
+                      >
+                        Submit Request to Demand Agent
+                      </button>
+                    </form>
+
+                    {/* Warehouses */}
+                    <div>
+                      <h3 className="font-bold uppercase tracking-wider text-emerald-300 mb-1.5">Warehouses &amp; Inventory</h3>
+                      <div className="space-y-2">
+                        {state.warehouses.map((w) => (
+                          <div key={w.id} className="bg-slate-950/80 border border-slate-800 rounded-lg p-2.5">
+                            <div className="font-bold text-white mb-1">{w.name}</div>
+                            <div className="grid grid-cols-5 gap-1 text-[10px] font-mono">
+                              {Object.entries(w.inventory).map(([item, obj]) => (
+                                <div
+                                  key={item}
+                                  className={`p-1 rounded border text-center ${
+                                    obj.qty < obj.threshold
+                                      ? "bg-rose-950/50 border-rose-500/60 text-rose-200"
+                                      : "bg-slate-900 border-slate-800 text-slate-300"
+                                  }`}
+                                >
+                                  <div className="uppercase">{item.slice(0, 4)}</div>
+                                  <div className="font-bold text-xs">{obj.qty}</div>
+                                </div>
+                              ))}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+
+                    {/* Fleet */}
+                    <div>
+                      <h3 className="font-bold uppercase tracking-wider text-cyan-300 mb-1.5">Fleet Telemetry (8 Vehicles)</h3>
+                      <div className="space-y-1.5">
+                        {state.vehicles.map((v) => (
+                          <div
+                            key={v.id}
+                            className="flex items-center justify-between bg-slate-950/80 border border-slate-800 rounded px-2.5 py-1.5"
+                          >
+                            <div>
+                              <span className="font-semibold text-white">{v.name}</span>{" "}
+                              <span className="text-[10px] text-slate-400">({v.type})</span>
+                            </div>
+                            <div className="font-mono text-[11px] flex items-center gap-2">
+                              <span className="text-slate-400">Fuel {v.fuelPct}%</span>
+                              <span
+                                className={`px-1.5 py-0.5 rounded text-[10px] uppercase ${
+                                  v.status === "en_route"
+                                    ? "bg-cyan-500/20 text-cyan-300"
+                                    : v.status === "awaiting_approval"
+                                    ? "bg-rose-500/20 text-rose-300"
+                                    : "bg-slate-800 text-slate-400"
+                                }`}
+                              >
+                                {v.status}
+                              </span>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+
+          {/* CLAUDE API KEY SETTINGS MODAL */}
+          {showKeyModal && (
+            <div className="fixed inset-0 z-[2000] bg-black/75 flex items-center justify-center p-4">
+              <div className="bg-slate-900 border border-slate-700 rounded-xl max-w-md w-full p-5 space-y-3">
+                <div className="flex items-center justify-between">
+                  <h2 className="font-bold text-sm text-cyan-300">Claude Orchestrator Reasoning (Optional)</h2>
+                  <button onClick={() => setShowKeyModal(false)} className="text-slate-400 hover:text-white">
+                    <Icon name="x" className="w-4 h-4" />
+                  </button>
+                </div>
+                <p className="text-xs text-slate-300 leading-relaxed">
+                  Paste an Anthropic API key to use <code className="text-cyan-300">claude-sonnet-4-6</code> for live structured-JSON Orchestrator reasoning. Leave blank to run in 100% deterministic heuristic fallback mode. Key stays in browser memory only.
+                </p>
+                <input
+                  type="password"
+                  placeholder="sk-ant-api03-..."
+                  value={claudeKey}
+                  onChange={(e) => setClaudeKey(e.target.value)}
+                  className="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-xs font-mono text-white"
+                />
+                <div className="flex justify-end gap-2">
+                  <button
+                    onClick={() => {
+                      setClaudeKey("");
+                      engine.orchestrator.setClaudeApiKey("");
+                      setShowKeyModal(false);
+                      notify("Switched to Deterministic Heuristic mode.", "cyan");
+                    }}
+                    className="px-3 py-1.5 rounded bg-slate-800 text-xs text-slate-300"
+                  >
+                    Use Fallback
+                  </button>
+                  <button
+                    onClick={() => {
+                      engine.orchestrator.setClaudeApiKey(claudeKey);
+                      setShowKeyModal(false);
+                      notify(claudeKey ? "Claude claude-sonnet-4-6 reasoning enabled!" : "Heuristic mode active.", "emerald");
+                    }}
+                    className="px-3 py-1.5 rounded bg-cyan-600 hover:bg-cyan-500 text-xs font-semibold text-white"
+                  >
+                    Save
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* DOCS & ARCHITECTURE MODAL */}
+          {showDocs && <DocsModal onClose={() => setShowDocs(false)} />}
+        </div>
+      );
+    }
+
+    const root = ReactDOM.createRoot(document.getElementById("root"));
+    root.render(<App />);
+  </script>
+</body>
+</html>
